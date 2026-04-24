@@ -1,0 +1,15 @@
+build*/
+vcpkg_installed/
+TestFootage/
+__pycache__/
+*.obj
+*.pdb
+*.ilk
+*.exe
+*.dll
+*.lib
+*.exp
+*.log
+*.user
+*.suo
+.vs/

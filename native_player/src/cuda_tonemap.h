@@ -1,0 +1,26 @@
+#pragma once
+
+#include <cstdint>
+#include <d3d11.h>
+#include <string>
+#include <vector>
+
+void CudaLogMessage(const std::wstring& message);
+bool CudaSupportsInterop(std::wstring& error);
+bool CudaInitializeD3D11Interop(ID3D11Device* device, std::wstring& error);
+
+bool CudaTonemapRGBAHalfToBGRA8(
+    const uint16_t* rgba_half,
+    int width,
+    int height,
+    float exposure,
+    std::vector<uint8_t>& out_bgra,
+    std::wstring& error);
+
+bool CudaTonemapRGBAHalfToD3D11Texture(
+    const uint16_t* rgba_half,
+    int width,
+    int height,
+    float exposure,
+    ID3D11Texture2D* texture,
+    std::wstring& error);

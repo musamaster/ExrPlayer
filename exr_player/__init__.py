@@ -1,0 +1,1 @@
+"""Minimal EXR player package."""

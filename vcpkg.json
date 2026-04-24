@@ -1,0 +1,8 @@
+{
+  "name": "exr-player",
+  "version-string": "0.1.0",
+  "dependencies": [
+    "openexr"
+  ],
+  "builtin-baseline": "cf3effd29a427442f2cde17ad33a46517d4625b5"
+}

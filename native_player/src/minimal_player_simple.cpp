@@ -1,0 +1,677 @@
+#include "d3d11_renderer.h"
+#include "playback_core.h"
+
+#include <windows.h>
+#include <mmsystem.h>
+
+#include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <iomanip>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+constexpr UINT_PTR TIMER_TITLE = 1;
+constexpr int kSeamPrimeCount = 8;
+
+struct AppState
+{
+    HWND hwnd = nullptr;
+    std::unique_ptr<D3D11Renderer> renderer;
+    PlaybackCore core;
+    SequenceProbeResult probe;
+    std::thread decode_thread;
+    std::thread upload_thread;
+    std::thread playback_thread;
+    std::atomic<bool> stop { false };
+    std::atomic<bool> playing { false };
+    std::atomic<int> fps { 60 };
+    std::atomic<int> current_frame { 0 };
+    std::atomic<int> displayed_frame { 0 };
+    std::atomic<int> resident_count { 0 };
+    std::atomic<int> upload_cursor { -1 };
+    std::atomic<int> upload_burst_remaining { 0 };
+    size_t frame_map_count = 0;
+    std::unique_ptr<std::atomic<int>[]> frame_to_slot_fast;
+    std::unique_ptr<std::atomic<int>[]> slot_to_frame_fast;
+    LARGE_INTEGER qpc_frequency {};
+    LARGE_INTEGER fps_sample_start {};
+    std::atomic<int> presented_frames { 0 };
+    std::atomic<double> measured_fps { 0.0 };
+    size_t slot_count = 0;
+    std::mutex slot_mutex;
+    std::vector<int> slot_to_frame;
+};
+
+std::unique_ptr<AppState> g_app;
+
+int WrapFrame(int frame_index)
+{
+    if (!g_app || g_app->probe.files.empty())
+        return 0;
+    const int total = static_cast<int>(g_app->probe.files.size());
+    const int wrapped = frame_index % total;
+    return wrapped < 0 ? wrapped + total : wrapped;
+}
+
+int ForwardDistance(int from_frame, int to_frame)
+{
+    if (!g_app || g_app->probe.files.empty())
+        return 0;
+    const int total = static_cast<int>(g_app->probe.files.size());
+    return (WrapFrame(to_frame) - WrapFrame(from_frame) + total) % total;
+}
+
+int ActiveWindowSize()
+{
+    if (!g_app || g_app->slot_count == 0 || g_app->probe.files.empty())
+        return 0;
+    const int total = static_cast<int>(g_app->probe.files.size());
+    const int capacity = static_cast<int>(g_app->slot_count);
+    return std::min(total, std::max(1, capacity - 4));
+}
+
+bool IsInActiveWindow(int frame_index)
+{
+    const int window = ActiveWindowSize();
+    if (window <= 0)
+        return false;
+    return ForwardDistance(g_app->current_frame.load(), frame_index) < window;
+}
+
+int FindSlotForFrameLocked(int frame_index)
+{
+    if (!g_app || frame_index < 0)
+        return -1;
+    for (size_t i = 0; i < g_app->slot_to_frame.size(); ++i)
+    {
+        if (g_app->slot_to_frame[i] == frame_index)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int FastSlotForFrame(int frame_index)
+{
+    if (!g_app ||
+        !g_app->frame_to_slot_fast ||
+        !g_app->slot_to_frame_fast ||
+        frame_index < 0 ||
+        static_cast<size_t>(frame_index) >= g_app->frame_map_count)
+    {
+        return -1;
+    }
+
+    const int slot = g_app->frame_to_slot_fast[static_cast<size_t>(frame_index)].load(std::memory_order_acquire);
+    if (slot < 0 || static_cast<size_t>(slot) >= g_app->slot_count)
+        return -1;
+
+    const int mapped_frame = g_app->slot_to_frame_fast[static_cast<size_t>(slot)].load(std::memory_order_acquire);
+    return mapped_frame == frame_index ? slot : -1;
+}
+
+void PublishSlotMapping(int slot, int frame_index)
+{
+    if (!g_app ||
+        !g_app->frame_to_slot_fast ||
+        !g_app->slot_to_frame_fast ||
+        slot < 0 ||
+        static_cast<size_t>(slot) >= g_app->slot_count ||
+        frame_index < 0 ||
+        static_cast<size_t>(frame_index) >= g_app->frame_map_count)
+    {
+        return;
+    }
+
+    const int old_frame = g_app->slot_to_frame_fast[static_cast<size_t>(slot)].exchange(frame_index, std::memory_order_acq_rel);
+    if (old_frame >= 0 && old_frame != frame_index && static_cast<size_t>(old_frame) < g_app->frame_map_count)
+    {
+        int expected = slot;
+        g_app->frame_to_slot_fast[static_cast<size_t>(old_frame)].compare_exchange_strong(
+            expected,
+            -1,
+            std::memory_order_acq_rel);
+    }
+    g_app->frame_to_slot_fast[static_cast<size_t>(frame_index)].store(slot, std::memory_order_release);
+}
+
+int AcquireSlotForFrameLocked(int frame_index)
+{
+    const int existing = FindSlotForFrameLocked(frame_index);
+    if (existing >= 0)
+        return existing;
+
+    for (size_t i = 0; i < g_app->slot_to_frame.size(); ++i)
+    {
+        if (g_app->slot_to_frame[i] < 0)
+            return static_cast<int>(i);
+    }
+
+    int best_slot = -1;
+    int best_distance = -1;
+    for (size_t i = 0; i < g_app->slot_to_frame.size(); ++i)
+    {
+        const int resident_frame = g_app->slot_to_frame[i];
+        if (resident_frame < 0)
+            return static_cast<int>(i);
+        if (IsInActiveWindow(resident_frame))
+            continue;
+
+        const int distance = ForwardDistance(g_app->current_frame.load(), resident_frame);
+        if (distance > best_distance)
+        {
+            best_distance = distance;
+            best_slot = static_cast<int>(i);
+        }
+    }
+    return best_slot;
+}
+
+bool IsResident(int frame_index)
+{
+    if (!g_app || frame_index < 0)
+        return false;
+    const int slot = FastSlotForFrame(frame_index);
+    return slot >= 0 && g_app->renderer->IsSlotReady(static_cast<size_t>(slot));
+}
+
+bool UploadFrameToRing(int frame_index)
+{
+    if (!g_app || !g_app->renderer || frame_index < 0 || static_cast<size_t>(frame_index) >= g_app->probe.files.size())
+        return false;
+
+    const int fast_slot = FastSlotForFrame(frame_index);
+    if (fast_slot >= 0 && g_app->renderer->IsSlotReady(static_cast<size_t>(fast_slot)))
+        return true;
+
+    int slot = -1;
+    bool used_free_slot = false;
+    {
+        std::scoped_lock lock(g_app->slot_mutex);
+        slot = FindSlotForFrameLocked(frame_index);
+        if (slot >= 0 &&
+            g_app->renderer->IsSlotReady(static_cast<size_t>(slot)))
+            return true;
+        if (slot < 0)
+        {
+            slot = AcquireSlotForFrameLocked(frame_index);
+            if (slot < 0)
+                return false;
+            used_free_slot = g_app->slot_to_frame[static_cast<size_t>(slot)] < 0;
+        }
+    }
+
+    std::wstring error;
+    bool ok = g_app->core.WithDecodedFrame(frame_index, [&](const DecodedFrame& frame) {
+        if (g_app->playing.load())
+        {
+            return g_app->renderer->TryUploadToSlot(
+                static_cast<size_t>(slot),
+                static_cast<size_t>(frame_index),
+                frame,
+                error);
+        }
+        return g_app->renderer->UploadToSlot(
+            static_cast<size_t>(slot),
+            static_cast<size_t>(frame_index),
+            frame,
+            error);
+    });
+    if (!ok)
+        return false;
+
+    {
+        std::scoped_lock lock(g_app->slot_mutex);
+        if (used_free_slot)
+            ++g_app->resident_count;
+        const int old_frame = g_app->slot_to_frame[static_cast<size_t>(slot)];
+        if (old_frame >= 0 && old_frame != frame_index && static_cast<size_t>(old_frame) < g_app->frame_map_count)
+        {
+            int expected = slot;
+            g_app->frame_to_slot_fast[static_cast<size_t>(old_frame)].compare_exchange_strong(
+                expected,
+                -1,
+                std::memory_order_acq_rel);
+        }
+        g_app->slot_to_frame[static_cast<size_t>(slot)] = frame_index;
+        PublishSlotMapping(slot, frame_index);
+    }
+    return true;
+}
+
+bool RenderFrameIfResident(int frame_index)
+{
+    if (!g_app || !g_app->renderer || frame_index < 0 || static_cast<size_t>(frame_index) >= g_app->probe.files.size())
+        return false;
+
+    const int slot = FastSlotForFrame(frame_index);
+    if (slot < 0 || !g_app->renderer->IsSlotReady(static_cast<size_t>(slot)))
+        return false;
+
+    g_app->renderer->RenderSlot(static_cast<size_t>(slot));
+    g_app->displayed_frame = frame_index;
+    ++g_app->presented_frames;
+
+    LARGE_INTEGER now {};
+    QueryPerformanceCounter(&now);
+    const double elapsed_ms =
+        (static_cast<double>(now.QuadPart - g_app->fps_sample_start.QuadPart) * 1000.0) /
+        static_cast<double>(std::max<LONGLONG>(1, g_app->qpc_frequency.QuadPart));
+    if (elapsed_ms >= 250.0)
+    {
+        g_app->measured_fps = (static_cast<double>(g_app->presented_frames.exchange(0)) * 1000.0) / elapsed_ms;
+        g_app->fps_sample_start = now;
+    }
+    return true;
+}
+
+int CountForwardResident(int start_frame, int max_count)
+{
+    if (!g_app || g_app->probe.files.empty() || max_count <= 0)
+        return 0;
+
+    const int total = static_cast<int>(g_app->probe.files.size());
+    const int start = WrapFrame(start_frame);
+    int count = 0;
+    for (int offset = 0; offset < max_count; ++offset)
+    {
+        const int frame = (start + offset) % total;
+        if (!IsResident(frame))
+            break;
+        ++count;
+    }
+    return count;
+}
+
+void PrimeFrames(int start_frame, int count)
+{
+    if (!g_app || g_app->probe.files.empty() || count <= 0)
+        return;
+
+    const int total = static_cast<int>(g_app->probe.files.size());
+    int frame = ((start_frame % total) + total) % total;
+    for (int i = 0; i < count; ++i)
+    {
+        UploadFrameToRing(frame);
+        frame = (frame + 1) % total;
+    }
+}
+
+void RequestUploadFrom(int frame_index, int burst_count = 1)
+{
+    if (!g_app || g_app->probe.files.empty())
+        return;
+    g_app->upload_cursor = WrapFrame(frame_index);
+    g_app->upload_burst_remaining = std::max(1, burst_count);
+}
+
+bool UploadNextMissingInWindow()
+{
+    if (!g_app || g_app->probe.files.empty())
+        return false;
+
+    const int total = static_cast<int>(g_app->probe.files.size());
+    const int window = ActiveWindowSize();
+    const int start = WrapFrame(g_app->current_frame.load());
+    for (int offset = 0; offset < window; ++offset)
+    {
+        const int frame = (start + offset) % total;
+        if (IsResident(frame))
+            continue;
+        if (!g_app->core.IsReady(frame))
+            return false;
+        return UploadFrameToRing(frame);
+    }
+    return false;
+}
+
+std::wstring FormatFixed(double value, int decimals)
+{
+    std::wostringstream stream;
+    stream << std::fixed << std::setprecision(decimals) << value;
+    return stream.str();
+}
+
+std::wstring BuildTitle()
+{
+    if (!g_app) return L"Minimal EXR Player Simple";
+    const std::wstring decoder = g_app->core.LastDecoderName().empty()
+        ? L"waiting"
+        : g_app->core.LastDecoderName();
+    return L"Simple Player  frame " + std::to_wstring(g_app->displayed_frame.load()) +
+        L"  decoded " + std::to_wstring(g_app->core.DecodedCount()) + L"/" + std::to_wstring(g_app->probe.files.size()) +
+        L"  resident " + std::to_wstring(g_app->resident_count.load()) + L"/" + std::to_wstring(g_app->slot_count) +
+        L"  fps " + std::to_wstring(static_cast<int>(g_app->measured_fps.load() + 0.5)) +
+        L"/" + std::to_wstring(g_app->fps.load()) +
+        L"  decode " + FormatFixed(g_app->core.LastDecodeMs(), 1) +
+        L"ms avg " + FormatFixed(g_app->core.AverageDecodeMs(), 1) +
+        L"ms (" + FormatFixed(g_app->core.DecodeFpsEquivalent(), 1) + L"fps)" +
+        L"  " + decoder;
+}
+
+void StartDecodeThread()
+{
+    g_app->decode_thread = std::thread([] {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        g_app->core.DecodeToCompletion(false);
+    });
+}
+
+void StartUploadThread()
+{
+    g_app->upload_thread = std::thread([] {
+        SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        const int total = static_cast<int>(g_app->probe.files.size());
+        while (!g_app->stop)
+        {
+            if (total <= 0)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+
+            if (g_app->playing.load())
+            {
+                const int window = ActiveWindowSize();
+                const int resident_ahead = CountForwardResident(g_app->current_frame.load(), window);
+                const int safe_runway = std::min(window, std::max(24, g_app->fps.load() / 2));
+                if (window > 0 && resident_ahead >= safe_runway)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                    continue;
+                }
+            }
+
+            const int preferred = g_app->upload_cursor.exchange(-1);
+            int burst_remaining = g_app->upload_burst_remaining.exchange(0);
+            if (preferred >= 0)
+            {
+                burst_remaining = std::max(1, burst_remaining);
+                int frame = preferred % total;
+                while (!g_app->stop && burst_remaining > 0)
+                {
+                    if (!g_app->core.IsReady(frame) || !UploadFrameToRing(frame))
+                    {
+                        g_app->upload_cursor = frame;
+                        g_app->upload_burst_remaining = burst_remaining;
+                        break;
+                    }
+                    frame = (frame + 1) % total;
+                    --burst_remaining;
+                }
+            }
+
+            UploadNextMissingInWindow();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+}
+
+void StartPlaybackThread()
+{
+    g_app->playback_thread = std::thread([] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        LARGE_INTEGER freq {};
+        QueryPerformanceFrequency(&freq);
+        LARGE_INTEGER next_tick {};
+        QueryPerformanceCounter(&next_tick);
+
+        while (!g_app->stop)
+        {
+            if (!g_app->playing)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                QueryPerformanceCounter(&next_tick);
+                continue;
+            }
+
+            const int total = static_cast<int>(g_app->probe.files.size());
+            if (total <= 0)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                continue;
+            }
+
+            const int current_frame = g_app->current_frame.load();
+            if (current_frame >= total - kSeamPrimeCount)
+                RequestUploadFrom(0, kSeamPrimeCount);
+
+            const double frame_ms = 1000.0 / static_cast<double>(std::max(1, g_app->fps.load()));
+            const LONGLONG frame_ticks = std::max<LONGLONG>(
+                1,
+                static_cast<LONGLONG>((frame_ms / 1000.0) * static_cast<double>(freq.QuadPart)));
+
+            LARGE_INTEGER now {};
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart < next_tick.QuadPart)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+
+            const int next_frame = (current_frame + 1) % total;
+            if (RenderFrameIfResident(next_frame))
+                g_app->current_frame = next_frame;
+            else
+                RequestUploadFrom(next_frame, kSeamPrimeCount);
+
+            next_tick.QuadPart += frame_ticks;
+            if (next_tick.QuadPart < now.QuadPart)
+                next_tick.QuadPart = now.QuadPart + frame_ticks;
+        }
+    });
+}
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg)
+    {
+    case WM_SIZE:
+        if (g_app && g_app->renderer)
+            g_app->renderer->Resize(static_cast<uint32_t>(LOWORD(lParam)), static_cast<uint32_t>(HIWORD(lParam)));
+        return 0;
+
+    case WM_KEYDOWN:
+        if (!g_app) return 0;
+        switch (wParam)
+        {
+        case VK_SPACE:
+        {
+            const bool play = !g_app->playing.load();
+            g_app->playing = play;
+            if (play && !g_app->probe.files.empty())
+            {
+                const int total = static_cast<int>(g_app->probe.files.size());
+                const int frame = ((g_app->current_frame.load() % total) + total) % total;
+                RequestUploadFrom(frame, kSeamPrimeCount);
+                PrimeFrames(frame, std::min(total, 8));
+                RenderFrameIfResident(frame);
+            }
+            return 0;
+        }
+        case VK_LEFT:
+            if (!g_app->probe.files.empty())
+            {
+                const int total = static_cast<int>(g_app->probe.files.size());
+                const int frame = (g_app->current_frame.load() - 1 + total) % total;
+                g_app->current_frame = frame;
+                RequestUploadFrom(frame, kSeamPrimeCount);
+                UploadFrameToRing(frame);
+                RenderFrameIfResident(frame);
+            }
+            return 0;
+        case VK_RIGHT:
+            if (!g_app->probe.files.empty())
+            {
+                const int total = static_cast<int>(g_app->probe.files.size());
+                const int frame = (g_app->current_frame.load() + 1) % total;
+                g_app->current_frame = frame;
+                RequestUploadFrom(frame, kSeamPrimeCount);
+                UploadFrameToRing(frame);
+                RenderFrameIfResident(frame);
+            }
+            return 0;
+        case '1':
+            g_app->fps = 24;
+            return 0;
+        case '2':
+            g_app->fps = 30;
+            return 0;
+        case '3':
+            g_app->fps = 60;
+            return 0;
+        case VK_ESCAPE:
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        return 0;
+
+    case WM_TIMER:
+        if (wParam == TIMER_TITLE)
+            SetWindowTextW(hwnd, BuildTitle().c_str());
+        return 0;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps {};
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_DESTROY:
+        if (g_app)
+        {
+            g_app->stop = true;
+            g_app->playing = false;
+            KillTimer(hwnd, TIMER_TITLE);
+            if (g_app->decode_thread.joinable())
+                g_app->decode_thread.join();
+            if (g_app->upload_thread.joinable())
+                g_app->upload_thread.join();
+            if (g_app->playback_thread.joinable())
+                g_app->playback_thread.join();
+        }
+        PostQuitMessage(0);
+        return 0;
+    }
+
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int show_cmd)
+{
+    std::filesystem::path folder = cmd_line;
+    if (folder.empty())
+        folder = L"E:\\ExrPlayer\\TestFootage\\Front";
+
+    timeBeginPeriod(1);
+    g_app = std::make_unique<AppState>();
+    QueryPerformanceFrequency(&g_app->qpc_frequency);
+    QueryPerformanceCounter(&g_app->fps_sample_start);
+
+    WNDCLASSW wc {};
+    wc.lpfnWndProc = WndProc;
+    wc.hInstance = instance;
+    wc.lpszClassName = L"ExrMinimalSimpleWindow";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassW(&wc);
+
+    HWND hwnd = CreateWindowW(
+        wc.lpszClassName,
+        L"Simple Player",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        1400,
+        900,
+        nullptr,
+        nullptr,
+        instance,
+        nullptr);
+    if (!hwnd)
+        return 1;
+
+    g_app->hwnd = hwnd;
+    std::wstring error;
+    g_app->renderer = std::make_unique<D3D11Renderer>();
+    if (!g_app->renderer->Initialize(hwnd, error))
+    {
+        MessageBoxW(hwnd, error.c_str(), L"Simple Player", MB_ICONERROR);
+        DestroyWindow(hwnd);
+        timeEndPeriod(1);
+        return 2;
+    }
+
+    PlaybackCoreOptions core_options {};
+    core_options.workers = 6;
+    core_options.prefer_cuda = true;
+    core_options.exposure = 0.0f;
+    core_options.startup_runway = 12;
+    if (!g_app->core.Open(folder, core_options, error))
+    {
+        MessageBoxW(hwnd, error.c_str(), L"Simple Player", MB_ICONERROR);
+        DestroyWindow(hwnd);
+        timeEndPeriod(1);
+        return 3;
+    }
+
+    g_app->probe = g_app->core.Probe();
+    g_app->renderer->ConfigureFrameCapacity(
+        g_app->probe.first_frame.width,
+        g_app->probe.first_frame.height,
+        g_app->probe.files.size(),
+        static_cast<size_t>(72));
+    g_app->slot_count = g_app->renderer->FrameCapacity();
+    g_app->slot_to_frame.assign(g_app->slot_count, -1);
+    g_app->frame_map_count = g_app->probe.files.size();
+    g_app->frame_to_slot_fast = std::make_unique<std::atomic<int>[]>(g_app->frame_map_count);
+    g_app->slot_to_frame_fast = std::make_unique<std::atomic<int>[]>(g_app->slot_count);
+    for (size_t i = 0; i < g_app->frame_map_count; ++i)
+        g_app->frame_to_slot_fast[i].store(-1, std::memory_order_relaxed);
+    for (size_t i = 0; i < g_app->slot_count; ++i)
+        g_app->slot_to_frame_fast[i].store(-1, std::memory_order_relaxed);
+
+    ShowWindow(hwnd, show_cmd);
+    UpdateWindow(hwnd);
+
+    StartDecodeThread();
+    StartUploadThread();
+    StartPlaybackThread();
+    SetTimer(hwnd, TIMER_TITLE, 250, nullptr);
+
+    const auto started = std::chrono::steady_clock::now();
+    while (std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1500))
+    {
+        PrimeFrames(0, std::min<int>(static_cast<int>(g_app->probe.files.size()), 8));
+        if (RenderFrameIfResident(0))
+        {
+            g_app->current_frame = 0;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+
+    MSG msg {};
+    while (GetMessageW(&msg, nullptr, 0, 0))
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    timeEndPeriod(1);
+    return 0;
+}

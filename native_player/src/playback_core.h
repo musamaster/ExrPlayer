@@ -50,6 +50,7 @@ public:
     void UploadReadyFrames(int start, int budget);
     void UploadAllReadyFrames();
     bool DecodeToCompletion(bool full_gpu);
+    void SetDecodePaused(bool paused);
 
     PlaybackBenchmarkResult RunPlaybackBenchmark(int fps, int loops, bool require_full_gpu);
 
@@ -81,6 +82,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::atomic<bool> stop_ { false };
+    std::atomic<bool> decode_paused_ { false };
     std::vector<std::thread> loaders_;
     std::atomic<int> decoded_count_ { 0 };
     std::atomic<int> uploaded_count_ { 0 };

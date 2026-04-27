@@ -20,6 +20,8 @@ namespace
 {
 constexpr UINT_PTR TIMER_TITLE = 1;
 constexpr int kSeamPrimeCount = 8;
+constexpr int kDecodePauseRunway = 30;
+constexpr int kDecodeResumeRunway = 12;
 
 struct AppState
 {
@@ -48,6 +50,7 @@ struct AppState
     size_t slot_count = 0;
     std::mutex slot_mutex;
     std::vector<int> slot_to_frame;
+    std::atomic<bool> decode_paused_for_playback { false };
 };
 
 std::unique_ptr<AppState> g_app;
@@ -445,6 +448,18 @@ void StartPlaybackThread()
             if (current_frame >= total - kSeamPrimeCount)
                 RequestUploadFrom(0, kSeamPrimeCount);
 
+            const int runway = CountForwardResident(current_frame, ActiveWindowSize());
+            if (!g_app->decode_paused_for_playback.load() && runway >= kDecodePauseRunway)
+            {
+                g_app->core.SetDecodePaused(true);
+                g_app->decode_paused_for_playback = true;
+            }
+            else if (g_app->decode_paused_for_playback.load() && runway <= kDecodeResumeRunway)
+            {
+                g_app->core.SetDecodePaused(false);
+                g_app->decode_paused_for_playback = false;
+            }
+
             const double frame_ms = 1000.0 / static_cast<double>(std::max(1, g_app->fps.load()));
             const LONGLONG frame_ticks = std::max<LONGLONG>(
                 1,
@@ -488,6 +503,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             const bool play = !g_app->playing.load();
             g_app->playing = play;
+            if (!play)
+            {
+                g_app->core.SetDecodePaused(false);
+                g_app->decode_paused_for_playback = false;
+            }
             if (play && !g_app->probe.files.empty())
             {
                 const int total = static_cast<int>(g_app->probe.files.size());
@@ -617,7 +637,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int show_cmd)
     }
 
     PlaybackCoreOptions core_options {};
-    core_options.workers = 6;
+    core_options.workers = 3;
     core_options.prefer_cuda = true;
     core_options.exposure = 0.0f;
     core_options.startup_runway = 12;

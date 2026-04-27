@@ -68,7 +68,7 @@ void PlaybackCore::StartLoaders()
                 {
                     std::unique_lock lock(mutex_);
                     cv_.wait(lock, [this] {
-                        return stop_ || !requested_.empty();
+                        return stop_ || (!decode_paused_.load() && !requested_.empty());
                     });
                     if (stop_)
                         return;
@@ -110,6 +110,13 @@ void PlaybackCore::StartLoaders()
             }
         });
     }
+}
+
+void PlaybackCore::SetDecodePaused(bool paused)
+{
+    decode_paused_ = paused;
+    if (!paused)
+        cv_.notify_all();
 }
 
 void PlaybackCore::StopLoaders()

@@ -1,5 +1,6 @@
 #include "exr_loader.h"
 #include "exr_core_loader.h"
+#include "cuda_dwab_decoder.h"
 #include "cuda_tonemap.h"
 
 #include <Imath/half.h>
@@ -64,6 +65,37 @@ bool LoadExrFrame(
     error.clear();
 
     const bool disable_core = (std::getenv("EXR_PLAYER_DISABLE_CORE") != nullptr);
+    const bool disable_cuda_dwab = (std::getenv("EXR_PLAYER_DISABLE_CUDA_DWAB") != nullptr);
+    const bool require_cuda_dwab = (std::getenv("EXR_PLAYER_REQUIRE_CUDA_DWAB") != nullptr);
+
+    if (prefer_cuda && !disable_cuda_dwab)
+    {
+        DecodedFrame cuda_frame;
+        std::wstring cuda_error;
+        if (LoadDwabFrameCuda(path, cuda_frame, cuda_error))
+        {
+            if (generate_preview_bgra)
+            {
+                std::wstring gpu_error;
+                bool used_cuda = CudaTonemapRGBAHalfToBGRA8(
+                    cuda_frame.rgba_half.data(),
+                    cuda_frame.width,
+                    cuda_frame.height,
+                    exposure,
+                    cuda_frame.preview_bgra,
+                    gpu_error);
+                if (!used_cuda)
+                    CpuTonemap(cuda_frame.rgba_half, exposure, cuda_frame.preview_bgra);
+            }
+            out_frame = std::move(cuda_frame);
+            return true;
+        }
+        if (require_cuda_dwab)
+        {
+            error = L"Required CUDA DWAB decoder failed: " + cuda_error;
+            return false;
+        }
+    }
 
     DecodedFrame core_frame;
     std::wstring core_error;

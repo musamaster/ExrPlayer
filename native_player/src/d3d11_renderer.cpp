@@ -1,4 +1,6 @@
 #include "d3d11_renderer.h"
+#include "cuda_dwab_decoder.h"
+#include "cuda_tonemap.h"
 #include <d3dcompiler.h>
 
 #include <algorithm>
@@ -84,6 +86,13 @@ bool D3D11Renderer::Initialize(HWND hwnd, std::wstring& error)
 
     if (!CreateDeviceAndSwapChain(hwnd, error)) return false;
     if (!CreatePipeline(error)) return false;
+#if defined(EXR_PLAYER_HAS_CUDA)
+    {
+        std::wstring cuda_error;
+        cuda_interop_available_ = CudaInitializeD3D11Interop(device_.Get(), cuda_error);
+        cuda_interop_checked_ = true;
+    }
+#endif
     RECT rc {};
     GetClientRect(hwnd_, &rc);
     Resize(static_cast<uint32_t>(std::max(1L, rc.right - rc.left)),
@@ -170,6 +179,47 @@ bool D3D11Renderer::TryUploadToSlot(size_t slot_index, size_t frame_index, const
     return UploadToSlotInternal(slot_index, frame_index, frame, false, error);
 }
 
+bool D3D11Renderer::EnsureSlotTexture(TextureSlot& slot, int width, int height, std::wstring& error)
+{
+    if (slot.texture && slot.width == width && slot.height == height)
+        return true;
+
+    slot.texture.Reset();
+    slot.srv.Reset();
+
+    D3D11_TEXTURE2D_DESC desc {};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+
+    HRESULT hr = device_->CreateTexture2D(&desc, nullptr, slot.texture.ReleaseAndGetAddressOf());
+    if (FAILED(hr))
+    {
+        error = L"CreateTexture2D failed.";
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc {};
+    srv_desc.Format = desc.Format;
+    srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv_desc.Texture2D.MipLevels = 1;
+    hr = device_->CreateShaderResourceView(slot.texture.Get(), &srv_desc, slot.srv.ReleaseAndGetAddressOf());
+    if (FAILED(hr))
+    {
+        error = L"CreateShaderResourceView failed.";
+        slot.texture.Reset();
+        return false;
+    }
+    slot.width = width;
+    slot.height = height;
+    return true;
+}
+
 bool D3D11Renderer::UploadToSlotInternal(size_t slot_index, size_t frame_index, const DecodedFrame& frame, bool wait_for_render, std::wstring& error)
 {
     error.clear();
@@ -197,39 +247,8 @@ bool D3D11Renderer::UploadToSlotInternal(size_t slot_index, size_t frame_index, 
     }
 
     TextureSlot& slot = slots_[slot_index];
-    if (!slot.texture)
-    {
-        D3D11_TEXTURE2D_DESC desc {};
-        desc.Width = static_cast<UINT>(frame.width);
-        desc.Height = static_cast<UINT>(frame.height);
-        desc.MipLevels = 1;
-        desc.ArraySize = 1;
-        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        desc.SampleDesc.Count = 1;
-        desc.Usage = D3D11_USAGE_DEFAULT;
-        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-
-        HRESULT hr = device_->CreateTexture2D(&desc, nullptr, slot.texture.ReleaseAndGetAddressOf());
-        if (FAILED(hr))
-        {
-            error = L"CreateTexture2D failed.";
-            return false;
-        }
-
-        D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc {};
-        srv_desc.Format = desc.Format;
-        srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        srv_desc.Texture2D.MipLevels = 1;
-        hr = device_->CreateShaderResourceView(slot.texture.Get(), &srv_desc, slot.srv.ReleaseAndGetAddressOf());
-        if (FAILED(hr))
-        {
-            error = L"CreateShaderResourceView failed.";
-            slot.texture.Reset();
-            return false;
-        }
-        slot.width = frame.width;
-        slot.height = frame.height;
-    }
+    if (!EnsureSlotTexture(slot, frame.width, frame.height, error))
+        return false;
 
     if (frame.rgba_half.empty())
     {
@@ -245,6 +264,57 @@ bool D3D11Renderer::UploadToSlotInternal(size_t slot_index, size_t frame_index, 
         frame.rgba_half.data(),
         static_cast<UINT>(frame.width * 8),
         0);
+
+    {
+        std::unique_lock cache_lock(cache_mutex_);
+        slot.frame_index = frame_index;
+        slot.last_used = ++use_counter_;
+        slot.width = frame.width;
+        slot.height = frame.height;
+        if (frame_index < frame_to_slot_.size())
+            frame_to_slot_[frame_index] = static_cast<int>(slot_index);
+    }
+    return true;
+}
+
+bool D3D11Renderer::UploadPreparedCudaToSlot(size_t slot_index, size_t frame_index, const CudaDwabPreparedFrame& frame, std::wstring& error)
+{
+    error.clear();
+#if defined(EXR_PLAYER_HAS_CUDA)
+    if (!cuda_interop_checked_ || !cuda_interop_available_)
+    {
+        std::unique_lock render_lock(render_mutex_);
+        std::wstring cuda_error;
+        cuda_interop_available_ = CudaInitializeD3D11Interop(device_.Get(), cuda_error);
+        cuda_interop_checked_ = true;
+        if (!cuda_interop_available_)
+        {
+            error = cuda_error.empty() ? L"CUDA/D3D11 interop is unavailable." : cuda_error;
+            return false;
+        }
+    }
+#endif
+
+    std::unique_lock render_lock(render_mutex_);
+
+    if (!device_ || !context_)
+    {
+        error = L"D3D11 device is not initialized.";
+        return false;
+    }
+
+    if (slot_index >= slots_.size())
+    {
+        error = L"Slot index out of range.";
+        return false;
+    }
+
+    TextureSlot& slot = slots_[slot_index];
+    if (!EnsureSlotTexture(slot, frame.width, frame.height, error))
+        return false;
+
+    if (!ReconstructPreparedDwabFrameToD3D11Texture(frame, slot.texture.Get(), error))
+        return false;
 
     {
         std::unique_lock cache_lock(cache_mutex_);

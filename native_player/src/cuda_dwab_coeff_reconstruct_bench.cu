@@ -15,6 +15,7 @@ extern "C" {
 #include <libdeflate.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +25,7 @@ extern "C" {
 #include <iostream>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -49,6 +51,7 @@ struct Options
     std::filesystem::path folder = L"E:\\ExrPlayer\\TestFootage\\Front";
     int limit = 8;
     int passes = 4;
+    int workers = 0;
 };
 
 struct DwaChunkSections
@@ -67,6 +70,23 @@ struct GpuBlockDesc
     uint16_t block_y = 0;
     uint16_t width = 0;
     uint16_t height = 0;
+};
+
+struct ChunkDecodeWork
+{
+    int frame_index = 0;
+    int chunk_y = 0;
+    int chunk_height = 0;
+    int blocks_x = 0;
+    int blocks_y = 0;
+    uint64_t output_base = 0;
+    uint32_t component_blocks = 0;
+    std::vector<uint8_t> packed;
+    std::vector<uint16_t> dc;
+    std::vector<uint16_t> ac;
+    std::vector<uint32_t> ac_offsets;
+    std::vector<uint32_t> ac_counts;
+    bool ok = true;
 };
 
 __constant__ float kIdctCos[64];
@@ -200,6 +220,8 @@ Options ParseArgs(int argc, wchar_t** argv)
             opts.limit = std::max(1, _wtoi(argv[++i]));
         else if (arg == L"--passes" && i + 1 < argc)
             opts.passes = std::max(1, _wtoi(argv[++i]));
+        else if (arg == L"--workers" && i + 1 < argc)
+            opts.workers = std::max(1, _wtoi(argv[++i]));
         else if (!arg.empty() && arg[0] != L'-')
             opts.folder = arg;
     }
@@ -365,6 +387,44 @@ bool BuildAcMeta(
     }
     return true;
 }
+
+bool DecodeChunkPayload(ChunkDecodeWork& work)
+{
+    DwaChunkSections sections;
+    if (!ParseDwaSections(work.packed.data(), work.packed.size(), sections))
+    {
+        work.ok = false;
+        return false;
+    }
+
+    std::vector<uint8_t> huf_spare;
+    libdeflate_decompressor* dc_decompressor = libdeflate_alloc_decompressor();
+    if (!dc_decompressor)
+    {
+        work.ok = false;
+        return false;
+    }
+
+    const bool ok =
+        DecompressAc(
+            sections.ac,
+            static_cast<size_t>(sections.counters[AC_COMPRESSED_SIZE]),
+            sections.counters[AC_UNCOMPRESSED_COUNT],
+            work.ac,
+            huf_spare) &&
+        DecompressDc(
+            sections.dc,
+            static_cast<size_t>(sections.counters[DC_COMPRESSED_SIZE]),
+            sections.counters[DC_UNCOMPRESSED_COUNT],
+            dc_decompressor,
+            work.dc) &&
+        work.dc.size() >= work.component_blocks &&
+        BuildAcMeta(work.ac, 0, work.component_blocks, work.ac_offsets, work.ac_counts);
+
+    libdeflate_free_decompressor(dc_decompressor);
+    work.ok = ok;
+    return ok;
+}
 }
 
 int wmain(int argc, wchar_t** argv)
@@ -386,19 +446,10 @@ int wmain(int argc, wchar_t** argv)
     std::vector<uint32_t> ac_counts;
     std::vector<GpuBlockDesc> blocks;
 
-    std::vector<uint8_t> packed;
-    std::vector<uint16_t> chunk_ac;
-    std::vector<uint16_t> chunk_dc;
-    std::vector<uint8_t> huf_spare;
-    libdeflate_decompressor* dc_decompressor = libdeflate_alloc_decompressor();
-    if (!dc_decompressor)
-    {
-        std::wcerr << L"Failed to allocate libdeflate decompressor.\n";
-        return 3;
-    }
-
     double read_ms = 0.0;
     double entropy_ms = 0.0;
+    double pack_ms = 0.0;
+    std::vector<ChunkDecodeWork> chunk_work;
     const auto load_started = std::chrono::high_resolution_clock::now();
     for (int frame_index = 0; frame_index < frame_count; ++frame_index)
     {
@@ -408,7 +459,6 @@ int wmain(int argc, wchar_t** argv)
         if (rv != EXR_ERR_SUCCESS)
         {
             std::wcerr << L"exr_start_read failed: " << Widen(exr_get_default_error_message(rv)) << L"\n";
-            libdeflate_free_decompressor(dc_decompressor);
             return 4;
         }
 
@@ -424,7 +474,6 @@ int wmain(int argc, wchar_t** argv)
         {
             std::wcerr << L"chunk query failed: " << Widen(exr_get_default_error_message(rv)) << L"\n";
             exr_finish(&ctxt);
-            libdeflate_free_decompressor(dc_decompressor);
             return 5;
         }
 
@@ -432,6 +481,7 @@ int wmain(int argc, wchar_t** argv)
         const int full_height = dw.max.y - dw.min.y + 1;
         const uint64_t output_base =
             static_cast<uint64_t>(frame_index) * static_cast<uint64_t>(width) * static_cast<uint64_t>(full_height);
+        chunk_work.reserve(chunk_work.size() + static_cast<size_t>(chunk_count));
 
         for (int chunk = 0; chunk < chunk_count; ++chunk)
         {
@@ -442,100 +492,116 @@ int wmain(int argc, wchar_t** argv)
             {
                 std::wcerr << L"chunk info failed: " << Widen(exr_get_default_error_message(rv)) << L"\n";
                 exr_finish(&ctxt);
-                libdeflate_free_decompressor(dc_decompressor);
                 return 6;
             }
 
-            packed.resize(static_cast<size_t>(cinfo.packed_size));
+            ChunkDecodeWork work;
+            work.frame_index = frame_index;
+            work.chunk_y = cinfo.start_y - dw.min.y;
+            work.chunk_height = std::min(scanlines_per_chunk, full_height - work.chunk_y);
+            work.blocks_x = (width + 7) / 8;
+            work.blocks_y = (work.chunk_height + 7) / 8;
+            work.output_base = output_base;
+            work.component_blocks = static_cast<uint32_t>(work.blocks_x * work.blocks_y) * 3u;
+            work.packed.resize(static_cast<size_t>(cinfo.packed_size));
             const auto read_started = std::chrono::high_resolution_clock::now();
-            rv = exr_read_chunk(ctxt, 0, &cinfo, packed.data());
+            rv = exr_read_chunk(ctxt, 0, &cinfo, work.packed.data());
             const auto read_ended = std::chrono::high_resolution_clock::now();
             read_ms += std::chrono::duration<double, std::milli>(read_ended - read_started).count();
             if (rv != EXR_ERR_SUCCESS)
             {
                 std::wcerr << L"chunk read failed: " << Widen(exr_get_default_error_message(rv)) << L"\n";
                 exr_finish(&ctxt);
-                libdeflate_free_decompressor(dc_decompressor);
                 return 7;
             }
 
-            DwaChunkSections sections;
-            if (!ParseDwaSections(packed.data(), packed.size(), sections))
-            {
-                std::wcerr << L"DWAB parse failed at frame " << frame_index << L" chunk " << chunk << L"\n";
-                exr_finish(&ctxt);
-                libdeflate_free_decompressor(dc_decompressor);
-                return 8;
-            }
-
-            const auto entropy_started = std::chrono::high_resolution_clock::now();
-            if (!DecompressAc(
-                    sections.ac,
-                    static_cast<size_t>(sections.counters[AC_COMPRESSED_SIZE]),
-                    sections.counters[AC_UNCOMPRESSED_COUNT],
-                    chunk_ac,
-                    huf_spare) ||
-                !DecompressDc(
-                    sections.dc,
-                    static_cast<size_t>(sections.counters[DC_COMPRESSED_SIZE]),
-                    sections.counters[DC_UNCOMPRESSED_COUNT],
-                    dc_decompressor,
-                    chunk_dc))
-            {
-                exr_finish(&ctxt);
-                libdeflate_free_decompressor(dc_decompressor);
-                return 9;
-            }
-            const auto entropy_ended = std::chrono::high_resolution_clock::now();
-            entropy_ms += std::chrono::duration<double, std::milli>(entropy_ended - entropy_started).count();
-
-            const int chunk_y = cinfo.start_y - dw.min.y;
-            const int chunk_height = std::min(scanlines_per_chunk, full_height - chunk_y);
-            const int blocks_x = (width + 7) / 8;
-            const int blocks_y = (chunk_height + 7) / 8;
-            const uint32_t plane_blocks = static_cast<uint32_t>(blocks_x * blocks_y);
-            const uint32_t component_blocks = plane_blocks * 3u;
-            if (chunk_dc.size() < component_blocks)
-            {
-                std::wcerr << L"Unexpected DC count in chunk.\n";
-                exr_finish(&ctxt);
-                libdeflate_free_decompressor(dc_decompressor);
-                return 10;
-            }
-
-            const uint32_t dc_base = static_cast<uint32_t>(all_dc.size());
-            const uint32_t ac_base = static_cast<uint32_t>(all_ac.size());
-            const uint32_t meta_base = static_cast<uint32_t>(ac_offsets.size());
-            all_dc.insert(all_dc.end(), chunk_dc.begin(), chunk_dc.begin() + component_blocks);
-            all_ac.insert(all_ac.end(), chunk_ac.begin(), chunk_ac.end());
-            if (!BuildAcMeta(chunk_ac, ac_base, component_blocks, ac_offsets, ac_counts))
-            {
-                std::wcerr << L"AC RLE scan failed in chunk.\n";
-                exr_finish(&ctxt);
-                libdeflate_free_decompressor(dc_decompressor);
-                return 11;
-            }
-
-            for (int by = 0; by < blocks_y; ++by)
-            {
-                for (int bx = 0; bx < blocks_x; ++bx)
-                {
-                    GpuBlockDesc desc;
-                    desc.dc_base = dc_base;
-                    desc.ac_meta_base = meta_base;
-                    desc.output_base = output_base + static_cast<uint64_t>(chunk_y) * static_cast<uint64_t>(width);
-                    desc.block_x = static_cast<uint16_t>(bx);
-                    desc.block_y = static_cast<uint16_t>(by);
-                    desc.width = static_cast<uint16_t>(width);
-                    desc.height = static_cast<uint16_t>(chunk_height);
-                    blocks.push_back(desc);
-                }
-            }
+            chunk_work.emplace_back(std::move(work));
         }
 
         exr_finish(&ctxt);
     }
-    libdeflate_free_decompressor(dc_decompressor);
+
+    const int decode_workers = opts.workers > 0
+        ? opts.workers
+        : std::max(1u, std::thread::hardware_concurrency());
+    const auto entropy_started = std::chrono::high_resolution_clock::now();
+    std::atomic<int> next_chunk { 0 };
+    std::vector<std::thread> decode_threads;
+    decode_threads.reserve(static_cast<size_t>(decode_workers));
+    for (int worker = 0; worker < decode_workers; ++worker)
+    {
+        decode_threads.emplace_back([&] {
+            for (;;)
+            {
+                const int index = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                if (index >= static_cast<int>(chunk_work.size()))
+                    break;
+                DecodeChunkPayload(chunk_work[static_cast<size_t>(index)]);
+            }
+        });
+    }
+    for (auto& thread : decode_threads)
+        thread.join();
+    const auto entropy_ended = std::chrono::high_resolution_clock::now();
+    entropy_ms = std::chrono::duration<double, std::milli>(entropy_ended - entropy_started).count();
+
+    const auto pack_started = std::chrono::high_resolution_clock::now();
+    size_t total_ac_values = 0;
+    size_t total_dc_values = 0;
+    size_t total_meta_values = 0;
+    size_t total_blocks = 0;
+    for (const ChunkDecodeWork& work : chunk_work)
+    {
+        if (!work.ok)
+        {
+            std::wcerr << L"Chunk decode failed at frame " << work.frame_index
+                << L" y " << work.chunk_y << L"\n";
+            return 9;
+        }
+        total_ac_values += work.ac.size();
+        total_dc_values += work.component_blocks;
+        total_meta_values += work.ac_offsets.size();
+        total_blocks += static_cast<size_t>(work.blocks_x) * static_cast<size_t>(work.blocks_y);
+    }
+    all_ac.reserve(total_ac_values);
+    all_dc.reserve(total_dc_values);
+    ac_offsets.reserve(total_meta_values);
+    ac_counts.reserve(total_meta_values);
+    blocks.reserve(total_blocks);
+
+    for (const ChunkDecodeWork& work : chunk_work)
+    {
+        const uint32_t dc_base = static_cast<uint32_t>(all_dc.size());
+        const uint32_t ac_base = static_cast<uint32_t>(all_ac.size());
+        const uint32_t meta_base = static_cast<uint32_t>(ac_offsets.size());
+        all_dc.insert(all_dc.end(), work.dc.begin(), work.dc.begin() + work.component_blocks);
+        all_ac.insert(all_ac.end(), work.ac.begin(), work.ac.end());
+        ac_offsets.resize(ac_offsets.size() + work.ac_offsets.size());
+        ac_counts.resize(ac_counts.size() + work.ac_counts.size());
+        for (size_t i = 0; i < work.ac_offsets.size(); ++i)
+        {
+            ac_offsets[static_cast<size_t>(meta_base) + i] = ac_base + work.ac_offsets[i];
+            ac_counts[static_cast<size_t>(meta_base) + i] = work.ac_counts[i];
+        }
+
+        for (int by = 0; by < work.blocks_y; ++by)
+        {
+            for (int bx = 0; bx < work.blocks_x; ++bx)
+            {
+                GpuBlockDesc desc;
+                desc.dc_base = dc_base;
+                desc.ac_meta_base = meta_base;
+                desc.output_base = work.output_base + static_cast<uint64_t>(work.chunk_y) * static_cast<uint64_t>(probe.first_frame.width);
+                desc.block_x = static_cast<uint16_t>(bx);
+                desc.block_y = static_cast<uint16_t>(by);
+                desc.width = static_cast<uint16_t>(probe.first_frame.width);
+                desc.height = static_cast<uint16_t>(work.chunk_height);
+                blocks.push_back(desc);
+            }
+        }
+    }
+    const auto pack_ended = std::chrono::high_resolution_clock::now();
+    pack_ms = std::chrono::duration<double, std::milli>(pack_ended - pack_started).count();
     const auto load_ended = std::chrono::high_resolution_clock::now();
     const double load_ms = std::chrono::duration<double, std::milli>(load_ended - load_started).count();
 
@@ -613,12 +679,15 @@ int wmain(int argc, wchar_t** argv)
     std::wcout << L"CUDA DWAB coefficient reconstruction bench\n";
     std::wcout << L"Frames: " << frame_count << L"/" << probe.files.size()
         << L"  size " << probe.first_frame.width << L"x" << probe.first_frame.height
+        << L"  workers " << decode_workers
         << L"  blocks " << blocks.size()
         << L"  DC MB " << std::fixed << std::setprecision(2) << (static_cast<double>(all_dc.size() * sizeof(uint16_t)) / (1024.0 * 1024.0))
         << L"  AC MB " << (static_cast<double>(all_ac.size() * sizeof(uint16_t)) / (1024.0 * 1024.0)) << L"\n";
     std::wcout << L"Load/prep " << load_ms << L" ms"
         << L"  read " << read_ms << L" ms"
-        << L"  entropy " << entropy_ms << L" ms\n";
+        << L"  entropy " << entropy_ms << L" ms"
+        << L"  pack " << pack_ms << L" ms"
+        << L"  throughput " << (static_cast<double>(frame_count) * 1000.0 / std::max(1.0, load_ms)) << L" fps\n";
     std::wcout << L"CUDA reconstruct avg " << std::fixed << std::setprecision(3)
         << avg_kernel_ms << L" ms"
         << L"  equivalent " << (static_cast<double>(frame_count) * 1000.0 / std::max(0.001, avg_kernel_ms))

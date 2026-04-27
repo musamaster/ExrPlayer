@@ -167,6 +167,23 @@ if(EXR_PLAYER_HAS_CUDA)
   target_compile_definitions(cuda_dwab_coeff_reconstruct_bench PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN IMATH_DLL OPENEXR_DLL)
   set_target_properties(cuda_dwab_coeff_reconstruct_bench PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
   target_compile_options(cuda_dwab_coeff_reconstruct_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--allow-unsupported-compiler>)
+
+  add_executable(dwab_pipeline_bench
+    native_player/src/dwab_pipeline_bench.cpp
+    native_player/src/sequence_probe.cpp
+    native_player/src/cuda_tonemap.cu
+    native_player/src/cuda_dwab_decoder.cu
+    vcpkg_installed/vcpkg/blds/openexr/src/v3.4.10-b0f6f6113a.clean/src/lib/OpenEXRCore/internal_huf.c
+    vcpkg_installed/vcpkg/blds/openexr/src/v3.4.10-b0f6f6113a.clean/src/lib/OpenEXRCore/memory.c
+  )
+  target_include_directories(dwab_pipeline_bench PRIVATE
+    native_player/src
+    vcpkg_installed/vcpkg/blds/openexr/src/v3.4.10-b0f6f6113a.clean/src/lib/OpenEXRCore
+  )
+  target_link_libraries(dwab_pipeline_bench PRIVATE OpenEXR::OpenEXR OpenEXR::OpenEXRCore CUDA::cudart deflate user32)
+  target_compile_definitions(dwab_pipeline_bench PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN IMATH_DLL OPENEXR_DLL EXR_PLAYER_HAS_CUDA=1)
+  set_target_properties(dwab_pipeline_bench PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+  target_compile_options(dwab_pipeline_bench PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--allow-unsupported-compiler>)
 else()
   target_sources(decode_bench PRIVATE native_player/src/cuda_stub.cpp)
   target_sources(decode_bench PRIVATE native_player/src/cuda_dwab_decoder_stub.cpp)

@@ -1,4 +1,5 @@
 #include "d3d11_renderer.h"
+#include "cuda_dwab_decoder.h"
 #include "playback_core.h"
 
 #include <windows.h>
@@ -7,6 +8,7 @@
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <iomanip>
 #include <memory>
@@ -23,6 +25,14 @@ constexpr int kSeamPrimeCount = 8;
 constexpr int kDecodePauseRunway = 30;
 constexpr int kDecodeResumeRunway = 12;
 
+enum PipelineFrameState : uint8_t
+{
+    PipelineMissing = 0,
+    PipelinePreparing = 1,
+    PipelinePrepared = 2,
+    PipelineUploading = 3
+};
+
 struct AppState
 {
     HWND hwnd = nullptr;
@@ -34,6 +44,8 @@ struct AppState
     std::thread playback_thread;
     std::atomic<bool> stop { false };
     std::atomic<bool> playing { false };
+    std::atomic<bool> auto_play_started { false };
+    std::atomic<bool> auto_play_enabled { true };
     std::atomic<int> fps { 60 };
     std::atomic<int> current_frame { 0 };
     std::atomic<int> displayed_frame { 0 };
@@ -51,6 +63,26 @@ struct AppState
     std::mutex slot_mutex;
     std::vector<int> slot_to_frame;
     std::atomic<bool> decode_paused_for_playback { false };
+    bool cuda_pipeline = true;
+    std::vector<std::thread> prepare_threads;
+    std::thread gpu_upload_thread;
+    std::mutex pipeline_mutex;
+    std::condition_variable pipeline_cv;
+    std::condition_variable pipeline_free_cv;
+    std::vector<std::shared_ptr<CudaDwabPreparedFrame>> pipeline_slots;
+    std::vector<std::shared_ptr<CudaDwabPreparedFrame>> pipeline_prepared;
+    std::vector<int> pipeline_prepared_slot;
+    std::vector<uint8_t> pipeline_ready;
+    std::vector<uint8_t> pipeline_failed;
+    std::vector<int> pipeline_free_slots;
+    std::atomic<int> pipeline_next_prepare { 0 };
+    std::atomic<int> pipeline_prepared_count { 0 };
+    std::atomic<int> pipeline_uploaded_count { 0 };
+    std::atomic<int> pipeline_failures { 0 };
+    std::atomic<double> pipeline_last_prepare_ms { 0.0 };
+    std::atomic<double> pipeline_total_prepare_ms { 0.0 };
+    std::atomic<double> pipeline_last_gpu_ms { 0.0 };
+    std::atomic<double> pipeline_total_gpu_ms { 0.0 };
 };
 
 std::unique_ptr<AppState> g_app;
@@ -79,6 +111,24 @@ int ActiveWindowSize()
     const int total = static_cast<int>(g_app->probe.files.size());
     const int capacity = static_cast<int>(g_app->slot_count);
     return std::min(total, std::max(1, capacity - 4));
+}
+
+int AutoPlayThreshold()
+{
+    if (!g_app || g_app->probe.files.empty())
+        return 0;
+
+    const int total = static_cast<int>(g_app->probe.files.size());
+    const int window = ActiveWindowSize();
+    if (window <= 0)
+        return 0;
+
+    if (window >= total)
+        return total;
+
+    // If the full sequence cannot fit in VRAM, start only after the whole
+    // rolling playback window is resident so decode has maximum runway.
+    return std::min(total, window);
 }
 
 bool IsInActiveWindow(int frame_index)
@@ -143,6 +193,27 @@ void PublishSlotMapping(int slot, int frame_index)
             std::memory_order_acq_rel);
     }
     g_app->frame_to_slot_fast[static_cast<size_t>(frame_index)].store(slot, std::memory_order_release);
+}
+
+void PublishResidentSlot(int slot, int frame_index, bool used_free_slot)
+{
+    if (!g_app || slot < 0 || static_cast<size_t>(slot) >= g_app->slot_count)
+        return;
+
+    std::scoped_lock lock(g_app->slot_mutex);
+    if (used_free_slot)
+        ++g_app->resident_count;
+    const int old_frame = g_app->slot_to_frame[static_cast<size_t>(slot)];
+    if (old_frame >= 0 && old_frame != frame_index && static_cast<size_t>(old_frame) < g_app->frame_map_count)
+    {
+        int expected = slot;
+        g_app->frame_to_slot_fast[static_cast<size_t>(old_frame)].compare_exchange_strong(
+            expected,
+            -1,
+            std::memory_order_acq_rel);
+    }
+    g_app->slot_to_frame[static_cast<size_t>(slot)] = frame_index;
+    PublishSlotMapping(slot, frame_index);
 }
 
 int AcquireSlotForFrameLocked(int frame_index)
@@ -230,22 +301,41 @@ bool UploadFrameToRing(int frame_index)
     if (!ok)
         return false;
 
+    PublishResidentSlot(slot, frame_index, used_free_slot);
+    return true;
+}
+
+bool UploadPreparedFrameToRing(int frame_index, const CudaDwabPreparedFrame& prepared)
+{
+    if (!g_app || !g_app->renderer || frame_index < 0 || static_cast<size_t>(frame_index) >= g_app->probe.files.size())
+        return false;
+
+    const int fast_slot = FastSlotForFrame(frame_index);
+    if (fast_slot >= 0 && g_app->renderer->IsSlotReady(static_cast<size_t>(fast_slot)))
+        return true;
+
+    int slot = -1;
+    bool used_free_slot = false;
     {
         std::scoped_lock lock(g_app->slot_mutex);
-        if (used_free_slot)
-            ++g_app->resident_count;
-        const int old_frame = g_app->slot_to_frame[static_cast<size_t>(slot)];
-        if (old_frame >= 0 && old_frame != frame_index && static_cast<size_t>(old_frame) < g_app->frame_map_count)
+        slot = FindSlotForFrameLocked(frame_index);
+        if (slot < 0)
         {
-            int expected = slot;
-            g_app->frame_to_slot_fast[static_cast<size_t>(old_frame)].compare_exchange_strong(
-                expected,
-                -1,
-                std::memory_order_acq_rel);
+            slot = AcquireSlotForFrameLocked(frame_index);
+            if (slot < 0)
+                return false;
+            used_free_slot = g_app->slot_to_frame[static_cast<size_t>(slot)] < 0;
         }
-        g_app->slot_to_frame[static_cast<size_t>(slot)] = frame_index;
-        PublishSlotMapping(slot, frame_index);
     }
+
+    std::wstring error;
+    if (!g_app->renderer->UploadPreparedCudaToSlot(static_cast<size_t>(slot), static_cast<size_t>(frame_index), prepared, error))
+    {
+        OutputDebugStringW((L"UploadPreparedCudaToSlot failed: " + error + L"\n").c_str());
+        return false;
+    }
+
+    PublishResidentSlot(slot, frame_index, used_free_slot);
     return true;
 }
 
@@ -297,6 +387,8 @@ void PrimeFrames(int start_frame, int count)
 {
     if (!g_app || g_app->probe.files.empty() || count <= 0)
         return;
+    if (g_app->cuda_pipeline)
+        return;
 
     const int total = static_cast<int>(g_app->probe.files.size());
     int frame = ((start_frame % total) + total) % total;
@@ -345,6 +437,39 @@ std::wstring FormatFixed(double value, int decimals)
 std::wstring BuildTitle()
 {
     if (!g_app) return L"Minimal EXR Player Simple";
+    if (g_app->cuda_pipeline)
+    {
+        const int prepared = g_app->pipeline_prepared_count.load();
+        const int uploaded = g_app->pipeline_uploaded_count.load();
+        int queued = 0;
+        {
+            std::scoped_lock lock(g_app->pipeline_mutex);
+            for (const uint8_t state : g_app->pipeline_ready)
+            {
+                if (state == PipelinePreparing || state == PipelinePrepared || state == PipelineUploading)
+                    ++queued;
+            }
+        }
+        const double avg_prepare = prepared > 0
+            ? g_app->pipeline_total_prepare_ms.load() / static_cast<double>(prepared)
+            : 0.0;
+        const double avg_gpu = uploaded > 0
+            ? g_app->pipeline_total_gpu_ms.load() / static_cast<double>(uploaded)
+            : 0.0;
+        return L"Simple Player CUDA pipeline  frame " + std::to_wstring(g_app->displayed_frame.load()) +
+            L"  queued " + std::to_wstring(queued) +
+            L"  resident " + std::to_wstring(g_app->resident_count.load()) + L"/" + std::to_wstring(g_app->slot_count) +
+            L"  runway " + std::to_wstring(CountForwardResident(g_app->current_frame.load(), AutoPlayThreshold())) +
+            L"/" + std::to_wstring(AutoPlayThreshold()) +
+            L"  failures " + std::to_wstring(g_app->pipeline_failures.load()) +
+            L"  fps " + std::to_wstring(static_cast<int>(g_app->measured_fps.load() + 0.5)) +
+            L"/" + std::to_wstring(g_app->fps.load()) +
+            L"  prep " + FormatFixed(g_app->pipeline_last_prepare_ms.load(), 1) +
+            L"ms avg " + FormatFixed(avg_prepare, 1) +
+            L"ms  gpu " + FormatFixed(g_app->pipeline_last_gpu_ms.load(), 1) +
+            L"ms avg " + FormatFixed(avg_gpu, 1) +
+            L"ms";
+    }
     const std::wstring decoder = g_app->core.LastDecoderName().empty()
         ? L"waiting"
         : g_app->core.LastDecoderName();
@@ -357,6 +482,238 @@ std::wstring BuildTitle()
         L"ms avg " + FormatFixed(g_app->core.AverageDecodeMs(), 1) +
         L"ms (" + FormatFixed(g_app->core.DecodeFpsEquivalent(), 1) + L"fps)" +
         L"  " + decoder;
+}
+
+bool PipelineMayUploadFrame(int frame_index)
+{
+    if (!g_app)
+        return false;
+    if (IsResident(frame_index))
+        return true;
+    const int window = ActiveWindowSize();
+    if (window <= 0)
+        return true;
+    const int current = WrapFrame(g_app->current_frame.load());
+    if (g_app->playing.load())
+        return ForwardDistance(current, frame_index) < window;
+    if (frame_index <= current)
+        return true;
+    return ForwardDistance(current, frame_index) < window;
+}
+
+bool IsInPipelineWindow(int frame_index)
+{
+    if (!g_app || frame_index < 0 || g_app->probe.files.empty())
+        return false;
+    const int window = std::max(1, ActiveWindowSize());
+    const int current = WrapFrame(g_app->current_frame.load());
+    return ForwardDistance(current, frame_index) < window;
+}
+
+int FindPipelinePrepareJobLocked()
+{
+    if (!g_app || g_app->probe.files.empty())
+        return -1;
+
+    const int total = static_cast<int>(g_app->probe.files.size());
+    const int window = std::max(1, ActiveWindowSize());
+    const int current = WrapFrame(g_app->current_frame.load());
+    for (int offset = 0; offset < window; ++offset)
+    {
+        const int frame = (current + offset) % total;
+        if (IsResident(frame))
+            continue;
+        uint8_t& state = g_app->pipeline_ready[static_cast<size_t>(frame)];
+        if (state == PipelineMissing)
+        {
+            state = PipelinePreparing;
+            return frame;
+        }
+    }
+    return -1;
+}
+
+int FindPipelineUploadJobLocked()
+{
+    if (!g_app || g_app->probe.files.empty())
+        return -1;
+
+    const int total = static_cast<int>(g_app->probe.files.size());
+    const int window = std::max(1, ActiveWindowSize());
+    const int current = WrapFrame(g_app->current_frame.load());
+    for (int offset = 0; offset < window; ++offset)
+    {
+        const int frame = (current + offset) % total;
+        if (g_app->pipeline_ready[static_cast<size_t>(frame)] == PipelinePrepared)
+            return frame;
+    }
+    return -1;
+}
+
+void ReleaseOneStalePreparedFrameLocked()
+{
+    if (!g_app || g_app->probe.files.empty())
+        return;
+
+    const int total = static_cast<int>(g_app->probe.files.size());
+    for (int frame = 0; frame < total; ++frame)
+    {
+        if (g_app->pipeline_ready[static_cast<size_t>(frame)] != PipelinePrepared)
+            continue;
+        if (IsInPipelineWindow(frame))
+            continue;
+
+        const int slot_id = g_app->pipeline_prepared_slot[static_cast<size_t>(frame)];
+        g_app->pipeline_prepared[static_cast<size_t>(frame)].reset();
+        g_app->pipeline_prepared_slot[static_cast<size_t>(frame)] = -1;
+        g_app->pipeline_ready[static_cast<size_t>(frame)] = PipelineMissing;
+        if (slot_id >= 0)
+            g_app->pipeline_free_slots.push_back(slot_id);
+        return;
+    }
+}
+
+void StartCudaPipeline()
+{
+    const int total = static_cast<int>(g_app->probe.files.size());
+    const unsigned int hw = std::thread::hardware_concurrency();
+    const int cpu_workers = std::max(4, std::min(16, hw > 0 ? static_cast<int>(hw) - 2 : 12));
+    const int prepared_slots = std::max(20, cpu_workers + 4);
+
+    g_app->pipeline_slots.reserve(static_cast<size_t>(prepared_slots));
+    g_app->pipeline_free_slots.reserve(static_cast<size_t>(prepared_slots));
+    for (int i = 0; i < prepared_slots; ++i)
+    {
+        g_app->pipeline_slots.push_back(std::make_shared<CudaDwabPreparedFrame>());
+        g_app->pipeline_free_slots.push_back(i);
+    }
+    g_app->pipeline_prepared.assign(static_cast<size_t>(total), {});
+    g_app->pipeline_prepared_slot.assign(static_cast<size_t>(total), -1);
+    g_app->pipeline_ready.assign(static_cast<size_t>(total), 0);
+    g_app->pipeline_failed.assign(static_cast<size_t>(total), 0);
+
+    for (int worker = 0; worker < cpu_workers; ++worker)
+    {
+        g_app->prepare_threads.emplace_back([] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            for (;;)
+            {
+                int slot_id = -1;
+                int index = -1;
+                std::shared_ptr<CudaDwabPreparedFrame> frame;
+                {
+                    std::unique_lock lock(g_app->pipeline_mutex);
+                    g_app->pipeline_free_cv.wait(lock, [] {
+                        return g_app->stop.load() || !g_app->pipeline_free_slots.empty();
+                    });
+                    if (g_app->stop.load())
+                        return;
+                    slot_id = g_app->pipeline_free_slots.back();
+                    g_app->pipeline_free_slots.pop_back();
+                    frame = g_app->pipeline_slots[static_cast<size_t>(slot_id)];
+                    index = FindPipelinePrepareJobLocked();
+                    if (index < 0)
+                        g_app->pipeline_free_slots.push_back(slot_id);
+                }
+                if (index < 0)
+                {
+                    g_app->pipeline_free_cv.notify_one();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+
+                std::wstring error;
+                const bool ok = PrepareDwabFrameCudaInput(
+                    g_app->probe.files[static_cast<size_t>(index)],
+                    1,
+                    *frame,
+                    error);
+                {
+                    std::scoped_lock lock(g_app->pipeline_mutex);
+                    if (ok)
+                    {
+                        g_app->pipeline_last_prepare_ms = frame->prepare_ms;
+                        g_app->pipeline_total_prepare_ms =
+                            g_app->pipeline_total_prepare_ms.load() + frame->prepare_ms;
+                        ++g_app->pipeline_prepared_count;
+                        g_app->pipeline_prepared[static_cast<size_t>(index)] = frame;
+                        g_app->pipeline_prepared_slot[static_cast<size_t>(index)] = slot_id;
+                    }
+                    else
+                    {
+                        g_app->pipeline_failed[static_cast<size_t>(index)] = 1;
+                        ++g_app->pipeline_failures;
+                        g_app->pipeline_free_slots.push_back(slot_id);
+                        OutputDebugStringW((L"PrepareDwabFrameCudaInput failed: " + error + L"\n").c_str());
+                    }
+                    g_app->pipeline_ready[static_cast<size_t>(index)] = ok ? PipelinePrepared : PipelineMissing;
+                }
+                g_app->pipeline_cv.notify_all();
+                g_app->pipeline_free_cv.notify_one();
+            }
+        });
+    }
+
+    g_app->gpu_upload_thread = std::thread([] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        while (!g_app->stop.load())
+        {
+            std::shared_ptr<CudaDwabPreparedFrame> frame;
+            int slot_id = -1;
+            int index = -1;
+            {
+                std::unique_lock lock(g_app->pipeline_mutex);
+                g_app->pipeline_cv.wait_for(lock, std::chrono::milliseconds(2), [&] {
+                    return g_app->stop.load() || FindPipelineUploadJobLocked() >= 0;
+                });
+                if (g_app->stop.load())
+                    break;
+                index = FindPipelineUploadJobLocked();
+                if (index < 0)
+                {
+                    ReleaseOneStalePreparedFrameLocked();
+                    g_app->pipeline_free_cv.notify_one();
+                    continue;
+                }
+                if (!g_app->pipeline_failed[static_cast<size_t>(index)])
+                {
+                    frame = std::move(g_app->pipeline_prepared[static_cast<size_t>(index)]);
+                    slot_id = g_app->pipeline_prepared_slot[static_cast<size_t>(index)];
+                    g_app->pipeline_prepared_slot[static_cast<size_t>(index)] = -1;
+                }
+                g_app->pipeline_ready[static_cast<size_t>(index)] = PipelineUploading;
+                g_app->pipeline_failed[static_cast<size_t>(index)] = 0;
+            }
+
+            if (!frame)
+                continue;
+
+            const auto gpu_started = std::chrono::high_resolution_clock::now();
+            if (UploadPreparedFrameToRing(index, *frame))
+            {
+                const double gpu_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - gpu_started).count();
+                g_app->pipeline_last_gpu_ms = gpu_ms;
+                g_app->pipeline_total_gpu_ms = g_app->pipeline_total_gpu_ms.load() + gpu_ms;
+                ++g_app->pipeline_uploaded_count;
+                if (index == 0)
+                    RenderFrameIfResident(0);
+            }
+            else
+            {
+                ++g_app->pipeline_failures;
+            }
+
+            {
+                std::scoped_lock lock(g_app->pipeline_mutex);
+                if (slot_id >= 0)
+                    g_app->pipeline_free_slots.push_back(slot_id);
+                g_app->pipeline_ready[static_cast<size_t>(index)] = PipelineMissing;
+            }
+            frame.reset();
+            g_app->pipeline_free_cv.notify_one();
+        }
+    });
 }
 
 void StartDecodeThread()
@@ -445,16 +802,16 @@ void StartPlaybackThread()
             }
 
             const int current_frame = g_app->current_frame.load();
-            if (current_frame >= total - kSeamPrimeCount)
+            if (!g_app->cuda_pipeline && current_frame >= total - kSeamPrimeCount)
                 RequestUploadFrom(0, kSeamPrimeCount);
 
             const int runway = CountForwardResident(current_frame, ActiveWindowSize());
-            if (!g_app->decode_paused_for_playback.load() && runway >= kDecodePauseRunway)
+            if (!g_app->cuda_pipeline && !g_app->decode_paused_for_playback.load() && runway >= kDecodePauseRunway)
             {
                 g_app->core.SetDecodePaused(true);
                 g_app->decode_paused_for_playback = true;
             }
-            else if (g_app->decode_paused_for_playback.load() && runway <= kDecodeResumeRunway)
+            else if (!g_app->cuda_pipeline && g_app->decode_paused_for_playback.load() && runway <= kDecodeResumeRunway)
             {
                 g_app->core.SetDecodePaused(false);
                 g_app->decode_paused_for_playback = false;
@@ -475,9 +832,23 @@ void StartPlaybackThread()
 
             const int next_frame = (current_frame + 1) % total;
             if (RenderFrameIfResident(next_frame))
+            {
                 g_app->current_frame = next_frame;
-            else
+                if (g_app->cuda_pipeline)
+                {
+                    g_app->pipeline_cv.notify_all();
+                    g_app->pipeline_free_cv.notify_all();
+                }
+            }
+            else if (!g_app->cuda_pipeline)
+            {
                 RequestUploadFrom(next_frame, kSeamPrimeCount);
+            }
+            else
+            {
+                g_app->pipeline_cv.notify_all();
+                g_app->pipeline_free_cv.notify_all();
+            }
 
             next_tick.QuadPart += frame_ticks;
             if (next_tick.QuadPart < now.QuadPart)
@@ -503,6 +874,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             const bool play = !g_app->playing.load();
             g_app->playing = play;
+            if (g_app->cuda_pipeline)
+            {
+                g_app->auto_play_enabled = false;
+                g_app->auto_play_started = true;
+                g_app->pipeline_cv.notify_all();
+                g_app->pipeline_free_cv.notify_all();
+            }
             if (!play)
             {
                 g_app->core.SetDecodePaused(false);
@@ -512,8 +890,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             {
                 const int total = static_cast<int>(g_app->probe.files.size());
                 const int frame = ((g_app->current_frame.load() % total) + total) % total;
-                RequestUploadFrom(frame, kSeamPrimeCount);
-                PrimeFrames(frame, std::min(total, 8));
+                if (!g_app->cuda_pipeline)
+                {
+                    RequestUploadFrom(frame, kSeamPrimeCount);
+                    PrimeFrames(frame, std::min(total, 8));
+                }
                 RenderFrameIfResident(frame);
             }
             return 0;
@@ -524,8 +905,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 const int total = static_cast<int>(g_app->probe.files.size());
                 const int frame = (g_app->current_frame.load() - 1 + total) % total;
                 g_app->current_frame = frame;
-                RequestUploadFrom(frame, kSeamPrimeCount);
-                UploadFrameToRing(frame);
+                if (g_app->cuda_pipeline)
+                {
+                    g_app->pipeline_cv.notify_all();
+                    g_app->pipeline_free_cv.notify_all();
+                }
+                if (!g_app->cuda_pipeline)
+                {
+                    RequestUploadFrom(frame, kSeamPrimeCount);
+                    UploadFrameToRing(frame);
+                }
                 RenderFrameIfResident(frame);
             }
             return 0;
@@ -535,8 +924,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 const int total = static_cast<int>(g_app->probe.files.size());
                 const int frame = (g_app->current_frame.load() + 1) % total;
                 g_app->current_frame = frame;
-                RequestUploadFrom(frame, kSeamPrimeCount);
-                UploadFrameToRing(frame);
+                if (g_app->cuda_pipeline)
+                {
+                    g_app->pipeline_cv.notify_all();
+                    g_app->pipeline_free_cv.notify_all();
+                }
+                if (!g_app->cuda_pipeline)
+                {
+                    RequestUploadFrom(frame, kSeamPrimeCount);
+                    UploadFrameToRing(frame);
+                }
                 RenderFrameIfResident(frame);
             }
             return 0;
@@ -557,7 +954,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_TIMER:
         if (wParam == TIMER_TITLE)
+        {
+            if (g_app && g_app->cuda_pipeline && !g_app->playing.load())
+            {
+                RenderFrameIfResident(g_app->current_frame.load());
+                if (g_app->auto_play_enabled.load() && !g_app->auto_play_started.load())
+                {
+                    const int threshold = AutoPlayThreshold();
+                    if (threshold > 0 && CountForwardResident(g_app->current_frame.load(), threshold) >= threshold)
+                    {
+                        g_app->auto_play_started = true;
+                        g_app->playing = true;
+                        g_app->pipeline_cv.notify_all();
+                        g_app->pipeline_free_cv.notify_all();
+                    }
+                }
+            }
             SetWindowTextW(hwnd, BuildTitle().c_str());
+        }
         return 0;
 
     case WM_PAINT:
@@ -577,6 +991,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             g_app->stop = true;
             g_app->playing = false;
             KillTimer(hwnd, TIMER_TITLE);
+            g_app->pipeline_cv.notify_all();
+            g_app->pipeline_free_cv.notify_all();
+            for (auto& thread : g_app->prepare_threads)
+            {
+                if (thread.joinable())
+                    thread.join();
+            }
+            if (g_app->gpu_upload_thread.joinable())
+                g_app->gpu_upload_thread.join();
             if (g_app->decode_thread.joinable())
                 g_app->decode_thread.join();
             if (g_app->upload_thread.joinable())
@@ -637,7 +1060,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int show_cmd)
     }
 
     PlaybackCoreOptions core_options {};
-    core_options.workers = 3;
+    core_options.workers = 1;
     core_options.prefer_cuda = true;
     core_options.exposure = 0.0f;
     core_options.startup_runway = 12;
@@ -668,15 +1091,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int show_cmd)
     ShowWindow(hwnd, show_cmd);
     UpdateWindow(hwnd);
 
-    StartDecodeThread();
-    StartUploadThread();
+    if (g_app->cuda_pipeline)
+        StartCudaPipeline();
+    else
+    {
+        StartDecodeThread();
+        StartUploadThread();
+    }
     StartPlaybackThread();
     SetTimer(hwnd, TIMER_TITLE, 250, nullptr);
 
     const auto started = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() - started < std::chrono::milliseconds(1500))
     {
-        PrimeFrames(0, std::min<int>(static_cast<int>(g_app->probe.files.size()), 8));
+        if (!g_app->cuda_pipeline)
+            PrimeFrames(0, std::min<int>(static_cast<int>(g_app->probe.files.size()), 8));
         if (RenderFrameIfResident(0))
         {
             g_app->current_frame = 0;

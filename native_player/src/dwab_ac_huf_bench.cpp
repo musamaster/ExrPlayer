@@ -28,6 +28,7 @@ extern "C" {
 #include <numeric>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -364,10 +365,33 @@ int wmain(int argc, wchar_t** argv)
 
     uint64_t compressed_bytes = 0;
     uint64_t output_elems = 0;
+    uint64_t huf_table_bytes = 0;
+    std::unordered_set<uint64_t> huf_table_hashes;
     for (const auto& chunk : chunks)
     {
         compressed_bytes += static_cast<uint64_t>(chunk.compressed.size());
         output_elems += chunk.output_count;
+        if (!opts.dc_zip && chunk.compressed.size() >= 20)
+        {
+            const auto read32 = [](const uint8_t* data) -> uint32_t {
+                return static_cast<uint32_t>(data[0]) |
+                    (static_cast<uint32_t>(data[1]) << 8) |
+                    (static_cast<uint32_t>(data[2]) << 16) |
+                    (static_cast<uint32_t>(data[3]) << 24);
+            };
+            const uint32_t table_len = read32(chunk.compressed.data() + 8);
+            if (20u + table_len <= chunk.compressed.size())
+            {
+                huf_table_bytes += table_len;
+                uint64_t hash = 1469598103934665603ull;
+                for (uint32_t i = 0; i < table_len; ++i)
+                {
+                    hash ^= chunk.compressed[20u + i];
+                    hash *= 1099511628211ull;
+                }
+                huf_table_hashes.insert(hash);
+            }
+        }
     }
 
     std::wcout << (opts.dc_zip ? L"DWAB DC ZIP bench\n" : L"DWAB AC Huffman bench\n");
@@ -381,6 +405,13 @@ int wmain(int argc, wchar_t** argv)
         << (static_cast<double>(output_elems * sizeof(uint16_t)) / (1024.0 * 1024.0)) << L" MB expanded"
         << L"  load " << load_ms << L" ms"
         << L"  raw read " << read_ms << L" ms\n";
+    if (!opts.dc_zip)
+    {
+        std::wcout << L"AC table bytes: "
+            << (static_cast<double>(huf_table_bytes) / (1024.0 * 1024.0)) << L" MB"
+            << L"  unique table hashes: " << huf_table_hashes.size()
+            << L"/" << chunks.size() << L"\n";
+    }
 
     std::atomic<size_t> next { 0 };
     std::atomic<int> failures { 0 };

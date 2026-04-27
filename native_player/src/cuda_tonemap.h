@@ -24,3 +24,10 @@ bool CudaTonemapRGBAHalfToD3D11Texture(
     float exposure,
     ID3D11Texture2D* texture,
     std::wstring& error);
+
+bool CudaCopyRGBAHalfDeviceToD3D11Texture(
+    const void* device_rgba_half,
+    int width,
+    int height,
+    ID3D11Texture2D* texture,
+    std::wstring& error);

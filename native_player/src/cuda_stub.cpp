@@ -39,3 +39,14 @@ bool CudaTonemapRGBAHalfToD3D11Texture(
     error = L"CUDA interop is not enabled in this build.";
     return false;
 }
+
+bool CudaCopyRGBAHalfDeviceToD3D11Texture(
+    const void*,
+    int,
+    int,
+    ID3D11Texture2D*,
+    std::wstring& error)
+{
+    error = L"CUDA interop is not enabled in this build.";
+    return false;
+}

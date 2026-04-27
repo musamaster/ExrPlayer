@@ -155,7 +155,7 @@ cudaGraphicsResource* GetOrRegisterTextureResource(ID3D11Texture2D* texture, std
 
     cudaGraphicsResource* resource = nullptr;
     const cudaError_t rc =
-        cudaGraphicsD3D11RegisterResource(&resource, texture, cudaGraphicsRegisterFlagsWriteDiscard);
+        cudaGraphicsD3D11RegisterResource(&resource, texture, cudaGraphicsRegisterFlagsNone);
     if (!CheckCuda(rc, error, L"cudaGraphicsD3D11RegisterResource failed"))
         return nullptr;
 
@@ -343,7 +343,6 @@ bool CudaTonemapRGBAHalfToD3D11Texture(
         AppendLogLine(error);
         return false;
     }
-    LogTextureDesc(texture);
 
     const int pixel_count = width * height;
     if (pixel_count <= 0)
@@ -411,5 +410,70 @@ bool CudaTonemapRGBAHalfToD3D11Texture(
     }
 
     if (!CheckCuda(rc, error, L"CUDA D3D11 upload failed")) return false;
+    return true;
+}
+
+bool CudaCopyRGBAHalfDeviceToD3D11Texture(
+    const void* device_rgba_half,
+    int width,
+    int height,
+    ID3D11Texture2D* texture,
+    std::wstring& error)
+{
+    error.clear();
+    if (!device_rgba_half)
+    {
+        error = L"CUDA device source pointer is null.";
+        AppendLogLine(error);
+        return false;
+    }
+    if (!texture)
+    {
+        error = L"Texture is null.";
+        AppendLogLine(error);
+        return false;
+    }
+    const int pixel_count = width * height;
+    if (pixel_count <= 0)
+    {
+        error = L"Invalid frame dimensions.";
+        AppendLogLine(error);
+        return false;
+    }
+
+    auto& cache = GetUploadCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+
+    cudaGraphicsResource* gfx = GetOrRegisterTextureResource(texture, error);
+    if (!gfx)
+    {
+        AppendLogLine(L"RegisterResource failed for texture pointer.");
+        return false;
+    }
+
+    cudaArray_t texture_array = nullptr;
+    cudaError_t rc = cudaGraphicsMapResources(1, &gfx);
+    if (rc == cudaSuccess)
+        rc = cudaGraphicsSubResourceGetMappedArray(&texture_array, gfx, 0, 0);
+
+    if (rc == cudaSuccess)
+    {
+        const size_t row_bytes = static_cast<size_t>(width) * 4u * sizeof(uint16_t);
+        rc = cudaMemcpy2DToArray(
+            texture_array,
+            0,
+            0,
+            device_rgba_half,
+            row_bytes,
+            row_bytes,
+            static_cast<size_t>(height),
+            cudaMemcpyDeviceToDevice);
+    }
+
+    cudaError_t unmap_rc = cudaGraphicsUnmapResources(1, &gfx);
+    if (rc == cudaSuccess)
+        rc = unmap_rc;
+
+    if (!CheckCuda(rc, error, L"CUDA D3D11 device upload failed")) return false;
     return true;
 }

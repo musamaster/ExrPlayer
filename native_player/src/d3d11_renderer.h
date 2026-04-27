@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+struct CudaDwabPreparedFrame;
+
 class D3D11Renderer
 {
 public:
@@ -30,6 +32,7 @@ public:
     bool IsSlotReady(size_t slot_index) const;
     bool UploadToSlot(size_t slot_index, size_t frame_index, const DecodedFrame& frame, std::wstring& error);
     bool TryUploadToSlot(size_t slot_index, size_t frame_index, const DecodedFrame& frame, std::wstring& error);
+    bool UploadPreparedCudaToSlot(size_t slot_index, size_t frame_index, const CudaDwabPreparedFrame& frame, std::wstring& error);
     void RenderSlot(size_t slot_index);
     size_t ResidentFrameCount() const;
     bool HasFrame(size_t frame_index) const;
@@ -56,6 +59,7 @@ private:
     size_t EstimateFrameCapacity(int frame_width, int frame_height, size_t total_frames) const;
     int FindSlotIndex(size_t frame_index) const;
     int AcquireSlotIndex(int width, int height);
+    bool EnsureSlotTexture(TextureSlot& slot, int width, int height, std::wstring& error);
     bool UploadToSlotInternal(size_t slot_index, size_t frame_index, const DecodedFrame& frame, bool wait_for_render, std::wstring& error);
 
     HWND hwnd_ = nullptr;

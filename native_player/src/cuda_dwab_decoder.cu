@@ -1428,20 +1428,20 @@ bool ReconstructPreparedDwabFrameCuda(
     return true;
 }
 
-bool ReconstructPreparedDwabFrameToD3D11Texture(
+bool ReconstructPreparedDwabFrameCudaDevice(
     const CudaDwabPreparedFrame& prepared,
-    ID3D11Texture2D* texture,
+    const void*& device_rgba_half,
+    int& width,
+    int& height,
     std::wstring& error)
 {
     error.clear();
+    device_rgba_half = nullptr;
+    width = 0;
+    height = 0;
     if (prepared.width <= 0 || prepared.height <= 0)
     {
         error = L"Prepared DWAB frame is empty.";
-        return false;
-    }
-    if (!texture)
-    {
-        error = L"Target D3D11 texture is null.";
         return false;
     }
 
@@ -1507,10 +1507,34 @@ bool ReconstructPreparedDwabFrameToD3D11Texture(
         return false;
     }
 
+    device_rgba_half = cuda_state.output.ptr;
+    width = prepared.width;
+    height = prepared.height;
+    return true;
+}
+
+bool ReconstructPreparedDwabFrameToD3D11Texture(
+    const CudaDwabPreparedFrame& prepared,
+    ID3D11Texture2D* texture,
+    std::wstring& error)
+{
+    error.clear();
+    if (!texture)
+    {
+        error = L"Target D3D11 texture is null.";
+        return false;
+    }
+
+    const void* device_rgba_half = nullptr;
+    int width = 0;
+    int height = 0;
+    if (!ReconstructPreparedDwabFrameCudaDevice(prepared, device_rgba_half, width, height, error))
+        return false;
+
     return CudaCopyRGBAHalfDeviceToD3D11Texture(
-        cuda_state.output.ptr,
-        prepared.width,
-        prepared.height,
+        device_rgba_half,
+        width,
+        height,
         texture,
         error);
 }

@@ -16,6 +16,10 @@ bool CudaInitializeD3D11Interop(ID3D11Device*, std::wstring& error)
     return false;
 }
 
+void CudaShutdownD3D11Interop()
+{
+}
+
 bool CudaTonemapRGBAHalfToBGRA8(
     const uint16_t*,
     int,

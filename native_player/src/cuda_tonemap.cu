@@ -103,6 +103,7 @@ struct UploadCache
     std::mutex mutex;
     bool interop_initialized = false;
     ID3D11Device* bound_device = nullptr;
+    int cuda_device = -1;
     uint16_t* device_input = nullptr;
     size_t device_input_capacity = 0;
     std::unordered_map<ID3D11Texture2D*, cudaGraphicsResource*> resources;
@@ -275,7 +276,31 @@ bool CudaInitializeD3D11Interop(ID3D11Device* device, std::wstring& error)
 
     cache.interop_initialized = true;
     cache.bound_device = device;
+    cache.cuda_device = cuda_device;
     return true;
+}
+
+void CudaShutdownD3D11Interop()
+{
+    auto& cache = GetUploadCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+
+    for (auto& [_, resource] : cache.resources)
+    {
+        if (resource)
+            cudaGraphicsUnregisterResource(resource);
+    }
+    cache.resources.clear();
+    cache.interop_initialized = false;
+    cache.bound_device = nullptr;
+    cache.cuda_device = -1;
+
+    if (cache.device_input)
+    {
+        cudaFree(cache.device_input);
+        cache.device_input = nullptr;
+        cache.device_input_capacity = 0;
+    }
 }
 
 bool CudaTonemapRGBAHalfToBGRA8(
@@ -444,36 +469,80 @@ bool CudaCopyRGBAHalfDeviceToD3D11Texture(
     auto& cache = GetUploadCache();
     std::lock_guard<std::mutex> lock(cache.mutex);
 
-    cudaGraphicsResource* gfx = GetOrRegisterTextureResource(texture, error);
-    if (!gfx)
+    cudaGetLastError();
+    if (cache.cuda_device >= 0)
     {
-        AppendLogLine(L"RegisterResource failed for texture pointer.");
-        return false;
+        if (!CheckCuda(cudaSetDevice(cache.cuda_device), error, L"cudaSetDevice(upload interop) failed"))
+            return false;
     }
 
-    cudaArray_t texture_array = nullptr;
-    cudaError_t rc = cudaGraphicsMapResources(1, &gfx);
-    if (rc == cudaSuccess)
-        rc = cudaGraphicsSubResourceGetMappedArray(&texture_array, gfx, 0, 0);
+    const size_t row_bytes = static_cast<size_t>(width) * 4u * sizeof(uint16_t);
+    const wchar_t* failed_stage = L"cudaGraphicsMapResources";
+    cudaError_t rc = cudaSuccess;
 
-    if (rc == cudaSuccess)
+    for (int attempt = 0; attempt < 2; ++attempt)
     {
-        const size_t row_bytes = static_cast<size_t>(width) * 4u * sizeof(uint16_t);
-        rc = cudaMemcpy2DToArray(
-            texture_array,
-            0,
-            0,
-            device_rgba_half,
-            row_bytes,
-            row_bytes,
-            static_cast<size_t>(height),
-            cudaMemcpyDeviceToDevice);
+        cudaGraphicsResource* gfx = GetOrRegisterTextureResource(texture, error);
+        if (!gfx)
+        {
+            AppendLogLine(L"RegisterResource failed for texture pointer.");
+            return false;
+        }
+
+        cudaArray_t texture_array = nullptr;
+        bool mapped = false;
+        failed_stage = L"cudaGraphicsMapResources";
+        rc = cudaGraphicsMapResources(1, &gfx);
+        if (rc == cudaSuccess)
+        {
+            mapped = true;
+            failed_stage = L"cudaGraphicsSubResourceGetMappedArray";
+            rc = cudaGraphicsSubResourceGetMappedArray(&texture_array, gfx, 0, 0);
+        }
+
+        if (rc == cudaSuccess)
+        {
+            failed_stage = L"cudaMemcpy2DToArray";
+            rc = cudaMemcpy2DToArray(
+                texture_array,
+                0,
+                0,
+                device_rgba_half,
+                row_bytes,
+                row_bytes,
+                static_cast<size_t>(height),
+                cudaMemcpyDeviceToDevice);
+        }
+
+        if (mapped)
+        {
+            const cudaError_t unmap_rc = cudaGraphicsUnmapResources(1, &gfx);
+            if (rc == cudaSuccess && unmap_rc != cudaSuccess)
+            {
+                failed_stage = L"cudaGraphicsUnmapResources";
+                rc = unmap_rc;
+            }
+        }
+
+        if (rc == cudaSuccess)
+            return true;
+
+        auto found = cache.resources.find(texture);
+        if (found != cache.resources.end())
+        {
+            cudaGraphicsUnregisterResource(found->second);
+            cache.resources.erase(found);
+        }
+
+        cudaGetLastError();
+        if (attempt == 0 && rc == cudaErrorInvalidResourceHandle)
+        {
+            AppendLogLine(L"Retrying CUDA D3D11 upload after invalid resource handle.");
+            continue;
+        }
+        break;
     }
 
-    cudaError_t unmap_rc = cudaGraphicsUnmapResources(1, &gfx);
-    if (rc == cudaSuccess)
-        rc = unmap_rc;
-
-    if (!CheckCuda(rc, error, L"CUDA D3D11 device upload failed")) return false;
-    return true;
+    if (!CheckCuda(rc, error, failed_stage)) return false;
+    return false;
 }

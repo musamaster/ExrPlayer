@@ -7,6 +7,7 @@
 #include <d3d11.h>
 
 #include <cstdint>
+#include <functional>
 #include <shared_mutex>
 #include <mutex>
 #include <string>
@@ -26,13 +27,19 @@ public:
     };
 
     bool Initialize(HWND hwnd, std::wstring& error);
+    void Shutdown();
     void Resize(uint32_t width, uint32_t height);
     void ConfigureFrameCapacity(int frame_width, int frame_height, size_t total_frames, size_t capacity_hint = 0);
     size_t FrameCapacity() const;
     bool IsSlotReady(size_t slot_index) const;
     bool UploadToSlot(size_t slot_index, size_t frame_index, const DecodedFrame& frame, std::wstring& error);
     bool TryUploadToSlot(size_t slot_index, size_t frame_index, const DecodedFrame& frame, std::wstring& error);
-    bool UploadPreparedCudaToSlot(size_t slot_index, size_t frame_index, const CudaDwabPreparedFrame& frame, std::wstring& error);
+    bool UploadPreparedCudaToSlot(
+        size_t slot_index,
+        size_t frame_index,
+        const CudaDwabPreparedFrame& frame,
+        std::wstring& error,
+        const std::function<void()>& before_copy = {});
     void RenderSlot(size_t slot_index);
     size_t ResidentFrameCount() const;
     bool HasFrame(size_t frame_index) const;

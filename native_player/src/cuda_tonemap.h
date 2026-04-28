@@ -8,6 +8,7 @@
 void CudaLogMessage(const std::wstring& message);
 bool CudaSupportsInterop(std::wstring& error);
 bool CudaInitializeD3D11Interop(ID3D11Device* device, std::wstring& error);
+void CudaShutdownD3D11Interop();
 
 bool CudaTonemapRGBAHalfToBGRA8(
     const uint16_t* rgba_half,

@@ -24,6 +24,7 @@ constexpr UINT_PTR TIMER_TITLE = 1;
 constexpr int kSeamPrimeCount = 8;
 constexpr int kDecodePauseRunway = 30;
 constexpr int kDecodeResumeRunway = 12;
+constexpr bool kUseCudaD3DInteropUpload = true;
 
 enum PipelineFrameState : uint8_t
 {
@@ -59,6 +60,11 @@ struct AppState
     LARGE_INTEGER fps_sample_start {};
     std::atomic<int> presented_frames { 0 };
     std::atomic<double> measured_fps { 0.0 };
+    std::atomic<int> playback_drops { 0 };
+    std::atomic<bool> upload_throttled { false };
+    std::atomic<int> present_epoch { 0 };
+    std::mutex present_mutex;
+    std::condition_variable present_cv;
     size_t slot_count = 0;
     std::mutex slot_mutex;
     std::vector<int> slot_to_frame;
@@ -216,6 +222,31 @@ void PublishResidentSlot(int slot, int frame_index, bool used_free_slot)
     PublishSlotMapping(slot, frame_index);
 }
 
+bool RetireSlotBeforeUpload(int slot)
+{
+    if (!g_app || slot < 0 || static_cast<size_t>(slot) >= g_app->slot_count)
+        return false;
+
+    std::scoped_lock lock(g_app->slot_mutex);
+    const int old_frame = g_app->slot_to_frame[static_cast<size_t>(slot)];
+    if (old_frame < 0)
+        return true;
+
+    if (static_cast<size_t>(old_frame) < g_app->frame_map_count)
+    {
+        int expected = slot;
+        g_app->frame_to_slot_fast[static_cast<size_t>(old_frame)].compare_exchange_strong(
+            expected,
+            -1,
+            std::memory_order_acq_rel);
+    }
+    g_app->slot_to_frame_fast[static_cast<size_t>(slot)].store(-1, std::memory_order_release);
+    g_app->slot_to_frame[static_cast<size_t>(slot)] = -1;
+    if (g_app->resident_count.load() > 0)
+        --g_app->resident_count;
+    return true;
+}
+
 int AcquireSlotForFrameLocked(int frame_index)
 {
     const int existing = FindSlotForFrameLocked(frame_index);
@@ -305,7 +336,9 @@ bool UploadFrameToRing(int frame_index)
     return true;
 }
 
-bool UploadPreparedFrameToRing(int frame_index, const CudaDwabPreparedFrame& prepared)
+void WaitForUploadPacingSlot();
+
+bool UploadPreparedFrameToRing(int frame_index, const CudaDwabPreparedFrame& prepared, std::wstring* out_error = nullptr)
 {
     if (!g_app || !g_app->renderer || frame_index < 0 || static_cast<size_t>(frame_index) >= g_app->probe.files.size())
         return false;
@@ -329,8 +362,47 @@ bool UploadPreparedFrameToRing(int frame_index, const CudaDwabPreparedFrame& pre
     }
 
     std::wstring error;
-    if (!g_app->renderer->UploadPreparedCudaToSlot(static_cast<size_t>(slot), static_cast<size_t>(frame_index), prepared, error))
+    bool uploaded = false;
+    if constexpr (kUseCudaD3DInteropUpload)
     {
+        uploaded = g_app->renderer->UploadPreparedCudaToSlot(
+            static_cast<size_t>(slot),
+            static_cast<size_t>(frame_index),
+            prepared,
+            error);
+        if (!uploaded)
+        {
+            DecodedFrame decoded;
+            std::wstring fallback_error;
+            uploaded =
+                ReconstructPreparedDwabFrameCuda(prepared, false, decoded, fallback_error) &&
+                g_app->renderer->UploadToSlot(
+                    static_cast<size_t>(slot),
+                    static_cast<size_t>(frame_index),
+                    decoded,
+                    fallback_error);
+            if (uploaded)
+                error.clear();
+            else if (!fallback_error.empty())
+                error += L" | fallback: " + fallback_error;
+        }
+    }
+    else
+    {
+        DecodedFrame decoded;
+        uploaded =
+            ReconstructPreparedDwabFrameCuda(prepared, false, decoded, error) &&
+            g_app->renderer->UploadToSlot(
+                static_cast<size_t>(slot),
+                static_cast<size_t>(frame_index),
+                decoded,
+                error);
+    }
+
+    if (!uploaded)
+    {
+        if (out_error)
+            *out_error = error;
         OutputDebugStringW((L"UploadPreparedCudaToSlot failed: " + error + L"\n").c_str());
         return false;
     }
@@ -351,6 +423,9 @@ bool RenderFrameIfResident(int frame_index)
     g_app->renderer->RenderSlot(static_cast<size_t>(slot));
     g_app->displayed_frame = frame_index;
     ++g_app->presented_frames;
+
+    g_app->present_epoch.fetch_add(1, std::memory_order_acq_rel);
+    g_app->present_cv.notify_all();
 
     LARGE_INTEGER now {};
     QueryPerformanceCounter(&now);
@@ -462,6 +537,7 @@ std::wstring BuildTitle()
             L"  runway " + std::to_wstring(CountForwardResident(g_app->current_frame.load(), AutoPlayThreshold())) +
             L"/" + std::to_wstring(AutoPlayThreshold()) +
             L"  failures " + std::to_wstring(g_app->pipeline_failures.load()) +
+            L"  drops " + std::to_wstring(g_app->playback_drops.load()) +
             L"  fps " + std::to_wstring(static_cast<int>(g_app->measured_fps.load() + 0.5)) +
             L"/" + std::to_wstring(g_app->fps.load()) +
             L"  prep " + FormatFixed(g_app->pipeline_last_prepare_ms.load(), 1) +
@@ -508,6 +584,46 @@ bool IsInPipelineWindow(int frame_index)
     const int window = std::max(1, ActiveWindowSize());
     const int current = WrapFrame(g_app->current_frame.load());
     return ForwardDistance(current, frame_index) < window;
+}
+
+bool ShouldThrottleCudaUpload()
+{
+    if (!g_app || !g_app->playing.load())
+        return false;
+
+    const int window = ActiveWindowSize();
+    if (window <= 0)
+        return false;
+
+    const int runway = CountForwardResident(g_app->current_frame.load(), window);
+    const int high_water = std::max(1, window - 4);
+    const int low_water = std::max(1, window - 16);
+
+    if (g_app->upload_throttled.load())
+    {
+        if (runway <= low_water)
+            g_app->upload_throttled = false;
+    }
+    else if (runway >= high_water)
+    {
+        g_app->upload_throttled = true;
+    }
+
+    return g_app->upload_throttled.load();
+}
+
+void WaitForUploadPacingSlot()
+{
+    if (!g_app || !g_app->playing.load())
+        return;
+
+    const int seen_epoch = g_app->present_epoch.load(std::memory_order_acquire);
+    std::unique_lock lock(g_app->present_mutex);
+    g_app->present_cv.wait_for(lock, std::chrono::milliseconds(20), [&] {
+        return g_app->stop.load() ||
+            !g_app->playing.load() ||
+            g_app->present_epoch.load(std::memory_order_acquire) != seen_epoch;
+    });
 }
 
 int FindPipelinePrepareJobLocked()
@@ -658,6 +774,12 @@ void StartCudaPipeline()
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         while (!g_app->stop.load())
         {
+            if (ShouldThrottleCudaUpload())
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
+
             std::shared_ptr<CudaDwabPreparedFrame> frame;
             int slot_id = -1;
             int index = -1;
@@ -688,20 +810,35 @@ void StartCudaPipeline()
             if (!frame)
                 continue;
 
+            WaitForUploadPacingSlot();
+            if (g_app->stop.load())
+                break;
+
             const auto gpu_started = std::chrono::high_resolution_clock::now();
-            if (UploadPreparedFrameToRing(index, *frame))
+            std::wstring upload_error;
+            if (UploadPreparedFrameToRing(index, *frame, &upload_error))
             {
                 const double gpu_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::high_resolution_clock::now() - gpu_started).count();
                 g_app->pipeline_last_gpu_ms = gpu_ms;
                 g_app->pipeline_total_gpu_ms = g_app->pipeline_total_gpu_ms.load() + gpu_ms;
                 ++g_app->pipeline_uploaded_count;
-                if (index == 0)
-                    RenderFrameIfResident(0);
             }
             else
             {
-                ++g_app->pipeline_failures;
+                {
+                    {
+                        std::scoped_lock lock(g_app->pipeline_mutex);
+                        g_app->pipeline_prepared[static_cast<size_t>(index)] = frame;
+                        g_app->pipeline_prepared_slot[static_cast<size_t>(index)] = slot_id;
+                        g_app->pipeline_ready[static_cast<size_t>(index)] = PipelinePrepared;
+                    }
+                    g_app->pipeline_cv.notify_all();
+                    std::this_thread::sleep_for(upload_error == L"CUDA upload texture ring is busy."
+                        ? std::chrono::milliseconds(1)
+                        : std::chrono::milliseconds(3));
+                    continue;
+                }
             }
 
             {
@@ -779,11 +916,13 @@ void StartUploadThread()
 void StartPlaybackThread()
 {
     g_app->playback_thread = std::thread([] {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         LARGE_INTEGER freq {};
         QueryPerformanceFrequency(&freq);
         LARGE_INTEGER next_tick {};
         QueryPerformanceCounter(&next_tick);
+        LARGE_INTEGER last_present {};
+        bool have_last_present = false;
 
         while (!g_app->stop)
         {
@@ -791,6 +930,7 @@ void StartPlaybackThread()
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 QueryPerformanceCounter(&next_tick);
+                have_last_present = false;
                 continue;
             }
 
@@ -826,13 +966,30 @@ void StartPlaybackThread()
             QueryPerformanceCounter(&now);
             if (now.QuadPart < next_tick.QuadPart)
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const LONGLONG remaining = next_tick.QuadPart - now.QuadPart;
+                if (remaining > freq.QuadPart / 250)
+                    Sleep(1);
+                else
+                    Sleep(0);
                 continue;
             }
 
             const int next_frame = (current_frame + 1) % total;
             if (RenderFrameIfResident(next_frame))
             {
+                LARGE_INTEGER after_present {};
+                QueryPerformanceCounter(&after_present);
+                if (have_last_present)
+                {
+                    const LONGLONG interval_ticks = after_present.QuadPart - last_present.QuadPart;
+                    if (interval_ticks > (frame_ticks * 3) / 2)
+                    {
+                        const int missed = static_cast<int>(interval_ticks / frame_ticks) - 1;
+                        g_app->playback_drops += std::max(1, missed);
+                    }
+                }
+                last_present = after_present;
+                have_last_present = true;
                 g_app->current_frame = next_frame;
                 if (g_app->cuda_pipeline)
                 {
@@ -842,17 +999,21 @@ void StartPlaybackThread()
             }
             else if (!g_app->cuda_pipeline)
             {
+                ++g_app->playback_drops;
                 RequestUploadFrom(next_frame, kSeamPrimeCount);
             }
             else
             {
+                ++g_app->playback_drops;
                 g_app->pipeline_cv.notify_all();
                 g_app->pipeline_free_cv.notify_all();
             }
 
             next_tick.QuadPart += frame_ticks;
-            if (next_tick.QuadPart < now.QuadPart)
-                next_tick.QuadPart = now.QuadPart + frame_ticks;
+            LARGE_INTEGER schedule_now {};
+            QueryPerformanceCounter(&schedule_now);
+            if (next_tick.QuadPart < schedule_now.QuadPart)
+                next_tick.QuadPart = schedule_now.QuadPart + frame_ticks;
         }
     });
 }
@@ -874,6 +1035,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         {
             const bool play = !g_app->playing.load();
             g_app->playing = play;
+            if (play)
+            {
+                g_app->playback_drops = 0;
+                g_app->upload_throttled = false;
+            }
             if (g_app->cuda_pipeline)
             {
                 g_app->auto_play_enabled = false;
@@ -1006,6 +1172,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_app->upload_thread.join();
             if (g_app->playback_thread.joinable())
                 g_app->playback_thread.join();
+            if (g_app->renderer)
+                g_app->renderer->Shutdown();
         }
         PostQuitMessage(0);
         return 0;
@@ -1077,7 +1245,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int show_cmd)
         g_app->probe.first_frame.width,
         g_app->probe.first_frame.height,
         g_app->probe.files.size(),
-        static_cast<size_t>(72));
+        static_cast<size_t>(112));
     g_app->slot_count = g_app->renderer->FrameCapacity();
     g_app->slot_to_frame.assign(g_app->slot_count, -1);
     g_app->frame_map_count = g_app->probe.files.size();

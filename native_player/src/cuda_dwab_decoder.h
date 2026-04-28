@@ -65,6 +65,13 @@ bool ReconstructPreparedDwabFrameCuda(
     DecodedFrame& out_frame,
     std::wstring& error);
 
+bool ReconstructPreparedDwabFrameCudaDevice(
+    const CudaDwabPreparedFrame& prepared,
+    const void*& device_rgba_half,
+    int& width,
+    int& height,
+    std::wstring& error);
+
 bool ReconstructPreparedDwabFrameToD3D11Texture(
     const CudaDwabPreparedFrame& prepared,
     ID3D11Texture2D* texture,

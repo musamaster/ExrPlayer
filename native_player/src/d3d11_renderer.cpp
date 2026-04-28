@@ -100,6 +100,29 @@ bool D3D11Renderer::Initialize(HWND hwnd, std::wstring& error)
     return true;
 }
 
+void D3D11Renderer::Shutdown()
+{
+    std::scoped_lock lock(cache_mutex_, render_mutex_);
+#if defined(EXR_PLAYER_HAS_CUDA)
+    CudaShutdownD3D11Interop();
+#endif
+    slots_.clear();
+    frame_to_slot_.clear();
+    rtv_.Reset();
+    constant_buffer_.Reset();
+    sampler_.Reset();
+    pixel_shader_.Reset();
+    vertex_shader_.Reset();
+    if (context_)
+        context_->ClearState();
+    swap_chain_.Reset();
+    context_.Reset();
+    device_.Reset();
+    cuda_interop_checked_ = false;
+    cuda_interop_available_ = false;
+    hwnd_ = nullptr;
+}
+
 void D3D11Renderer::ConfigureFrameCapacity(int frame_width, int frame_height, size_t total_frames, size_t capacity_hint)
 {
     std::scoped_lock lock(cache_mutex_, render_mutex_);
@@ -277,13 +300,23 @@ bool D3D11Renderer::UploadToSlotInternal(size_t slot_index, size_t frame_index, 
     return true;
 }
 
-bool D3D11Renderer::UploadPreparedCudaToSlot(size_t slot_index, size_t frame_index, const CudaDwabPreparedFrame& frame, std::wstring& error)
+bool D3D11Renderer::UploadPreparedCudaToSlot(
+    size_t slot_index,
+    size_t frame_index,
+    const CudaDwabPreparedFrame& frame,
+    std::wstring& error,
+    const std::function<void()>& before_copy)
 {
     error.clear();
+    if (!device_)
+    {
+        error = L"D3D11 device is not initialized.";
+        return false;
+    }
+
 #if defined(EXR_PLAYER_HAS_CUDA)
     if (!cuda_interop_checked_ || !cuda_interop_available_)
     {
-        std::unique_lock render_lock(render_mutex_);
         std::wstring cuda_error;
         cuda_interop_available_ = CudaInitializeD3D11Interop(device_.Get(), cuda_error);
         cuda_interop_checked_ = true;
@@ -295,29 +328,43 @@ bool D3D11Renderer::UploadPreparedCudaToSlot(size_t slot_index, size_t frame_ind
     }
 #endif
 
-    std::unique_lock render_lock(render_mutex_);
-
-    if (!device_ || !context_)
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
     {
-        error = L"D3D11 device is not initialized.";
-        return false;
+        std::unique_lock cache_lock(cache_mutex_);
+        if (slot_index >= slots_.size())
+        {
+            error = L"Slot index out of range.";
+            return false;
+        }
+        TextureSlot& slot = slots_[slot_index];
+        if (!EnsureSlotTexture(slot, frame.width, frame.height, error))
+            return false;
+        texture = slot.texture;
     }
 
-    if (slot_index >= slots_.size())
+    const void* device_rgba_half = nullptr;
+    int device_width = 0;
+    int device_height = 0;
+    if (!ReconstructPreparedDwabFrameCudaDevice(frame, device_rgba_half, device_width, device_height, error))
+        return false;
+
+    if (before_copy)
+        before_copy();
+
     {
-        error = L"Slot index out of range.";
-        return false;
+        std::scoped_lock render_lock(render_mutex_);
+        if (!CudaCopyRGBAHalfDeviceToD3D11Texture(device_rgba_half, device_width, device_height, texture.Get(), error))
+            return false;
     }
-
-    TextureSlot& slot = slots_[slot_index];
-    if (!EnsureSlotTexture(slot, frame.width, frame.height, error))
-        return false;
-
-    if (!ReconstructPreparedDwabFrameToD3D11Texture(frame, slot.texture.Get(), error))
-        return false;
 
     {
         std::unique_lock cache_lock(cache_mutex_);
+        if (slot_index >= slots_.size())
+        {
+            error = L"Slot index out of range after upload.";
+            return false;
+        }
+        TextureSlot& slot = slots_[slot_index];
         slot.frame_index = frame_index;
         slot.last_used = ++use_counter_;
         slot.width = frame.width;
@@ -460,6 +507,10 @@ bool D3D11Renderer::CreateDeviceAndSwapChain(HWND hwnd, std::wstring& error)
         error = L"D3D11CreateDeviceAndSwapChain failed.";
         return false;
     }
+
+    Microsoft::WRL::ComPtr<ID3D10Multithread> multithread;
+    if (SUCCEEDED(context_.As(&multithread)))
+        multithread->SetMultithreadProtected(TRUE);
 
     Microsoft::WRL::ComPtr<IDXGIDevice1> dxgi_device1;
     if (SUCCEEDED(device_.As(&dxgi_device1)))

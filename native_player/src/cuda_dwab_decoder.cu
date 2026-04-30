@@ -1428,6 +1428,109 @@ bool ReconstructPreparedDwabFrameCuda(
     return true;
 }
 
+bool ReconstructPreparedDwabFrameCudaInto(
+    const CudaDwabPreparedFrame& prepared,
+    uint16_t* out_rgba_half,
+    size_t out_rgba_half_count,
+    int& out_width,
+    int& out_height,
+    double& out_decode_ms,
+    std::wstring& error)
+{
+    error.clear();
+    out_width = 0;
+    out_height = 0;
+    out_decode_ms = 0.0;
+    if (prepared.width <= 0 || prepared.height <= 0)
+    {
+        error = L"Prepared DWAB frame is empty.";
+        return false;
+    }
+    if (!out_rgba_half)
+    {
+        error = L"Output RGBA half buffer is null.";
+        return false;
+    }
+
+    const size_t pixel_count = static_cast<size_t>(prepared.width) * static_cast<size_t>(prepared.height);
+    const size_t output_values = pixel_count * 4;
+    if (out_rgba_half_count < output_values)
+    {
+        error = L"Output RGBA half buffer is too small.";
+        return false;
+    }
+
+    const auto started = Clock::now();
+    thread_local ThreadCudaState cuda_state;
+    if (!EnsureThreadCuda(cuda_state, error))
+        return false;
+    if (!EnsureDwaLinearLut(cuda_state, error))
+        return false;
+
+    const size_t dc_bytes = prepared.DcCount() * sizeof(uint16_t);
+    const size_t ac_bytes = prepared.AcCount() * sizeof(uint16_t);
+    const size_t offsets_bytes = prepared.ac_offsets.size() * sizeof(uint32_t);
+    const size_t counts_bytes = prepared.ac_counts.size() * sizeof(uint32_t);
+    const size_t chunk_bases_bytes = prepared.chunk_dc_bases.size() * sizeof(uint32_t);
+    const size_t chunk_plane_blocks_bytes = prepared.chunk_plane_blocks.size() * sizeof(uint32_t);
+    const size_t output_bytes = pixel_count * sizeof(ushort4);
+
+    if (!EnsureDeviceBuffer(cuda_state.dc, dc_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.ac, ac_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.ac_offsets, offsets_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.ac_counts, counts_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.chunk_dc_bases, chunk_bases_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.chunk_ac_meta_bases, chunk_bases_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.chunk_plane_blocks, chunk_plane_blocks_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.output, output_bytes, error))
+    {
+        return false;
+    }
+
+    if (!CheckCuda(cudaMemcpyAsync(cuda_state.dc.ptr, prepared.DcData(), dc_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared dc") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.ac.ptr, prepared.AcData(), ac_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_offsets.ptr, prepared.ac_offsets.data(), offsets_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared offsets") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_counts.ptr, prepared.ac_counts.data(), counts_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared counts") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_dc_bases.ptr, prepared.chunk_dc_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared dc bases") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_ac_meta_bases.ptr, prepared.chunk_ac_meta_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac bases") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_plane_blocks.ptr, prepared.chunk_plane_blocks.data(), chunk_plane_blocks_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared plane blocks"))
+    {
+        return false;
+    }
+
+    const size_t total_plane_blocks =
+        static_cast<size_t>(prepared.total_blocks_x) * static_cast<size_t>(prepared.total_blocks_y);
+    const uint32_t chunk_blocks_y = static_cast<uint32_t>((prepared.scanlines_per_chunk + 7) / 8);
+    DwaCompactReconstructKernel<<<static_cast<unsigned int>(total_plane_blocks), 64, 0, cuda_state.stream>>>(
+        static_cast<uint32_t>(total_plane_blocks),
+        static_cast<uint32_t>(prepared.total_blocks_x),
+        static_cast<uint32_t>(prepared.width),
+        static_cast<uint32_t>(prepared.height),
+        chunk_blocks_y,
+        static_cast<const uint32_t*>(cuda_state.chunk_dc_bases.ptr),
+        static_cast<const uint32_t*>(cuda_state.chunk_ac_meta_bases.ptr),
+        static_cast<const uint32_t*>(cuda_state.chunk_plane_blocks.ptr),
+        static_cast<const uint16_t*>(cuda_state.dc.ptr),
+        static_cast<const uint16_t*>(cuda_state.ac.ptr),
+        static_cast<const uint32_t*>(cuda_state.ac_offsets.ptr),
+        static_cast<const uint32_t*>(cuda_state.ac_counts.ptr),
+        static_cast<const uint16_t*>(cuda_state.linear_lut.ptr),
+        static_cast<ushort4*>(cuda_state.output.ptr));
+    if (!CheckCuda(cudaGetLastError(), error, L"DwaCompactReconstructKernel prepared into"))
+        return false;
+
+    if (!CheckCuda(cudaMemcpyAsync(out_rgba_half, cuda_state.output.ptr, output_bytes, cudaMemcpyDeviceToHost, cuda_state.stream), error, L"cudaMemcpyAsync prepared into output") ||
+        !CheckCuda(cudaStreamSynchronize(cuda_state.stream), error, L"cudaStreamSynchronize prepared into"))
+    {
+        return false;
+    }
+
+    out_width = prepared.width;
+    out_height = prepared.height;
+    out_decode_ms = MsSince(started);
+    return true;
+}
+
 bool ReconstructPreparedDwabFrameCudaDevice(
     const CudaDwabPreparedFrame& prepared,
     const void*& device_rgba_half,

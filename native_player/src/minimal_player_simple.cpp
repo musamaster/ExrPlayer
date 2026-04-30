@@ -440,6 +440,21 @@ bool RenderFrameIfResident(int frame_index)
     return true;
 }
 
+D3D11Renderer::DisplayTransform NextDisplayTransform(D3D11Renderer::DisplayTransform transform)
+{
+    using Transform = D3D11Renderer::DisplayTransform;
+    switch (transform)
+    {
+    case Transform::Linear:
+        return Transform::Aces13Srgb;
+    case Transform::Aces13Srgb:
+        return Transform::Aces20Srgb;
+    case Transform::Aces20Srgb:
+    default:
+        return Transform::Linear;
+    }
+}
+
 int CountForwardResident(int start_frame, int max_count)
 {
     if (!g_app || g_app->probe.files.empty() || max_count <= 0)
@@ -512,6 +527,10 @@ std::wstring FormatFixed(double value, int decimals)
 std::wstring BuildTitle()
 {
     if (!g_app) return L"Minimal EXR Player Simple";
+    const std::wstring display =
+        g_app->renderer
+            ? D3D11Renderer::DisplayTransformName(g_app->renderer->GetDisplayTransform())
+            : L"Unknown";
     if (g_app->cuda_pipeline)
     {
         const int prepared = g_app->pipeline_prepared_count.load();
@@ -538,6 +557,7 @@ std::wstring BuildTitle()
             L"/" + std::to_wstring(AutoPlayThreshold()) +
             L"  failures " + std::to_wstring(g_app->pipeline_failures.load()) +
             L"  drops " + std::to_wstring(g_app->playback_drops.load()) +
+            L"  view " + display +
             L"  fps " + std::to_wstring(static_cast<int>(g_app->measured_fps.load() + 0.5)) +
             L"/" + std::to_wstring(g_app->fps.load()) +
             L"  prep " + FormatFixed(g_app->pipeline_last_prepare_ms.load(), 1) +
@@ -552,6 +572,7 @@ std::wstring BuildTitle()
     return L"Simple Player  frame " + std::to_wstring(g_app->displayed_frame.load()) +
         L"  decoded " + std::to_wstring(g_app->core.DecodedCount()) + L"/" + std::to_wstring(g_app->probe.files.size()) +
         L"  resident " + std::to_wstring(g_app->resident_count.load()) + L"/" + std::to_wstring(g_app->slot_count) +
+        L"  view " + display +
         L"  fps " + std::to_wstring(static_cast<int>(g_app->measured_fps.load() + 0.5)) +
         L"/" + std::to_wstring(g_app->fps.load()) +
         L"  decode " + FormatFixed(g_app->core.LastDecodeMs(), 1) +
@@ -1111,6 +1132,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         case '3':
             g_app->fps = 60;
+            return 0;
+        case 'C':
+            if (g_app->renderer)
+            {
+                g_app->renderer->SetDisplayTransform(
+                    NextDisplayTransform(g_app->renderer->GetDisplayTransform()));
+                RenderFrameIfResident(g_app->current_frame.load());
+                SetWindowTextW(hwnd, BuildTitle().c_str());
+            }
             return 0;
         case VK_ESCAPE:
             DestroyWindow(hwnd);

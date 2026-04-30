@@ -1,17 +1,21 @@
 #include "cuda_dwab_decoder.h"
 #include "d3d11_renderer.h"
+#include "dwab_stream_protocol.h"
 #include "sequence_probe.h"
 
 #include <windows.h>
 #include <mmsystem.h>
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <cwctype>
 #include <thread>
 #include <vector>
 
@@ -45,10 +49,15 @@ struct State
     std::atomic<int> uploads { 0 };
     std::atomic<int> fallbacks { 0 };
     std::atomic<int> prepares { 0 };
+    std::atomic<double> last_prepare_ms { 0.0 };
+    std::atomic<double> last_upload_ms { 0.0 };
     std::atomic<int> present_epoch { 0 };
     std::mutex present_mutex;
     std::condition_variable present_cv;
     size_t capacity = 0;
+    HANDLE shared_mapping = nullptr;
+    dwab_stream::SharedState* shared = nullptr;
+    uint64_t upload_serial = 0;
 };
 
 State g;
@@ -141,6 +150,132 @@ void PublishLocked(int slot, int frame)
     RetireSlotLocked(slot);
     g.slot_to_frame[static_cast<size_t>(slot)] = frame;
     g.frame_to_slot[static_cast<size_t>(frame)] = slot;
+    if (g.shared && slot >= 0 && static_cast<uint32_t>(slot) < dwab_stream::kMaxSlots)
+    {
+        auto& shared_slot = g.shared->slots[static_cast<size_t>(slot)];
+        shared_slot.frame_index = frame;
+        shared_slot.ready = 1;
+        shared_slot.upload_serial = ++g.upload_serial;
+    }
+}
+
+void CopyWideTruncated(wchar_t* dst, size_t capacity, const std::wstring& src)
+{
+    if (!dst || capacity == 0)
+        return;
+
+    const size_t count = std::min(capacity - 1, src.size());
+    wmemcpy(dst, src.c_str(), count);
+    dst[count] = L'\0';
+}
+
+std::wstring MakeStreamName(const std::filesystem::path& folder)
+{
+    std::wstring name = folder.filename().wstring();
+    if (name.empty())
+        name = L"default";
+    for (wchar_t& ch : name)
+    {
+        if (!std::iswalnum(ch))
+            ch = L'_';
+    }
+    return L"Local\\DwabStream_" + name;
+}
+
+void UpdateSharedStats(dwab_stream::StreamState state)
+{
+    if (!g.shared)
+        return;
+
+    int resident = 0;
+    {
+        std::scoped_lock lock(g.mutex);
+        for (size_t i = 0; i < g.slot_to_frame.size(); ++i)
+        {
+            const bool ready = g.slot_to_frame[i] >= 0 && g.renderer.IsSlotReady(i);
+            if (i < dwab_stream::kMaxSlots)
+            {
+                g.shared->slots[i].frame_index = ready ? g.slot_to_frame[i] : -1;
+                g.shared->slots[i].ready = ready ? 1u : 0u;
+            }
+            if (ready)
+                ++resident;
+        }
+    }
+
+    g.shared->state = static_cast<uint32_t>(state);
+    g.shared->uploads = static_cast<uint64_t>(g.uploads.load());
+    g.shared->prepares = static_cast<uint64_t>(g.prepares.load());
+    g.shared->fallbacks = static_cast<uint64_t>(g.fallbacks.load());
+    g.shared->drops = static_cast<uint64_t>(g.drops.load());
+    g.shared->current_frame = g.current.load();
+    g.shared->resident_count = resident;
+    g.shared->active_window = Window();
+    g.shared->last_prepare_ms = g.last_prepare_ms.load();
+    g.shared->last_upload_ms = g.last_upload_ms.load();
+}
+
+bool InitializeSharedState(const std::wstring& stream_name, const std::filesystem::path& folder, std::wstring& error)
+{
+    SECURITY_DESCRIPTOR sd {};
+    InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION);
+    SetSecurityDescriptorDacl(&sd, TRUE, nullptr, FALSE);
+    SECURITY_ATTRIBUTES sa {};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = &sd;
+    sa.bInheritHandle = FALSE;
+
+    g.shared_mapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE,
+        &sa,
+        PAGE_READWRITE,
+        0,
+        static_cast<DWORD>(sizeof(dwab_stream::SharedState)),
+        stream_name.c_str());
+    if (!g.shared_mapping)
+    {
+        error = L"CreateFileMappingW failed.";
+        return false;
+    }
+
+    g.shared = static_cast<dwab_stream::SharedState*>(MapViewOfFile(
+        g.shared_mapping,
+        FILE_MAP_ALL_ACCESS,
+        0,
+        0,
+        sizeof(dwab_stream::SharedState)));
+    if (!g.shared)
+    {
+        error = L"MapViewOfFile failed.";
+        CloseHandle(g.shared_mapping);
+        g.shared_mapping = nullptr;
+        return false;
+    }
+
+    *g.shared = dwab_stream::SharedState {};
+    g.shared->width = static_cast<uint32_t>(std::max(0, g.probe.first_frame.width));
+    g.shared->height = static_cast<uint32_t>(std::max(0, g.probe.first_frame.height));
+    g.shared->frame_count = static_cast<uint32_t>(g.probe.files.size());
+    g.shared->slot_count = static_cast<uint32_t>(std::min<size_t>(g.capacity, dwab_stream::kMaxSlots));
+    g.shared->direct_gpu_textures = kUseCudaD3DInteropUpload ? 1u : 0u;
+    CopyWideTruncated(g.shared->stream_name, dwab_stream::kMaxNameChars, stream_name);
+    CopyWideTruncated(g.shared->sequence_path, dwab_stream::kMaxPathChars, folder.wstring());
+    return true;
+}
+
+void ShutdownSharedState()
+{
+    if (g.shared)
+    {
+        g.shared->state = static_cast<uint32_t>(dwab_stream::StreamState::Stopped);
+        UnmapViewOfFile(g.shared);
+        g.shared = nullptr;
+    }
+    if (g.shared_mapping)
+    {
+        CloseHandle(g.shared_mapping);
+        g.shared_mapping = nullptr;
+    }
 }
 
 int FindPrepareJobLocked()
@@ -204,6 +339,7 @@ void PrepareWorker()
             std::scoped_lock lock(g.mutex);
             if (ok)
             {
+                g.last_prepare_ms = frame->prepare_ms;
                 g.prepared[static_cast<size_t>(frame_index)] = frame;
                 g.prepared_slot[static_cast<size_t>(frame_index)] = slot_id;
                 g.states[static_cast<size_t>(frame_index)] = Prepared;
@@ -279,6 +415,7 @@ void UploadWorker()
                 return;
         }
 
+        const auto upload_started = std::chrono::high_resolution_clock::now();
         std::wstring error;
         bool ok = false;
         if constexpr (kUseCudaD3DInteropUpload)
@@ -316,6 +453,8 @@ void UploadWorker()
             if (ok)
             {
                 PublishLocked(render_slot, frame_index);
+                g.last_upload_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::high_resolution_clock::now() - upload_started).count();
                 ++g.uploads;
             }
             else
@@ -359,7 +498,31 @@ int wmain(int argc, wchar_t** argv)
     timeBeginPeriod(1);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     const std::filesystem::path folder = argc > 1 ? argv[1] : L"E:\\ExrPlayer\\TestFootage\\Front";
-    const int loops = argc > 2 ? std::max(1, _wtoi(argv[2])) : 3;
+    bool serve = false;
+    int loops = 3;
+    int transform_mode = 0;
+    std::wstring explicit_stream_name;
+    for (int i = 2; i < argc; ++i)
+    {
+        const std::wstring arg = argv[i];
+        if (arg == L"--serve")
+        {
+            serve = true;
+            loops = 0;
+        }
+        else if (arg == L"--name" && i + 1 < argc)
+        {
+            explicit_stream_name = argv[++i];
+        }
+        else if (arg == L"--transform" && i + 1 < argc)
+        {
+            transform_mode = std::clamp(_wtoi(argv[++i]), 0, 2);
+        }
+        else
+        {
+            loops = std::max(1, _wtoi(arg.c_str()));
+        }
+    }
     std::wstring error;
     if (!ProbeSequenceFolder(folder, g.probe, error))
     {
@@ -385,6 +548,7 @@ int wmain(int argc, wchar_t** argv)
         timeEndPeriod(1);
         return 4;
     }
+    g.renderer.SetDisplayTransform(static_cast<D3D11Renderer::DisplayTransform>(transform_mode));
     g.renderer.ConfigureFrameCapacity(g.probe.first_frame.width, g.probe.first_frame.height, g.probe.files.size(), 112);
     g.capacity = g.renderer.FrameCapacity();
     g.frame_to_slot.assign(g.probe.files.size(), -1);
@@ -400,6 +564,18 @@ int wmain(int argc, wchar_t** argv)
         g.free_slots.push_back(i);
     }
 
+    const std::wstring stream_name = explicit_stream_name.empty() ? MakeStreamName(folder) : explicit_stream_name;
+    if (!InitializeSharedState(stream_name, folder, error))
+    {
+        std::wcerr << L"shared state failed: " << error << L"\n";
+        g.renderer.Shutdown();
+        DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        timeEndPeriod(1);
+        return 5;
+    }
+    std::wcout << L"dwab stream shared memory: " << stream_name << L"\n";
+
     std::vector<std::thread> workers;
     for (int i = 0; i < 12; ++i)
         workers.emplace_back(PrepareWorker);
@@ -410,6 +586,7 @@ int wmain(int argc, wchar_t** argv)
     auto last_progress = wait_start;
     while (CountForwardResident(0, threshold) < threshold)
     {
+        UpdateSharedStats(dwab_stream::StreamState::Caching);
         const auto now = std::chrono::steady_clock::now();
         if (now - last_progress > std::chrono::seconds(2))
         {
@@ -438,7 +615,7 @@ int wmain(int argc, wchar_t** argv)
     QueryPerformanceCounter(&next_tick);
 
     const int total = static_cast<int>(g.probe.files.size());
-    const int target_frames = total * loops;
+    const int target_frames = serve ? INT_MAX : total * loops;
     g.playback_started = true;
     for (int i = 0; i < target_frames && !g.stop.load();)
     {
@@ -474,8 +651,14 @@ int wmain(int argc, wchar_t** argv)
             have_last = true;
             g.current = next_frame;
             g.present_epoch.fetch_add(1, std::memory_order_acq_rel);
+            if (g.shared)
+            {
+                g.shared->current_frame = next_frame;
+                g.shared->present_serial++;
+            }
             g.present_cv.notify_all();
-            ++i;
+            if (!serve || i < INT_MAX - 1)
+                ++i;
             g.cv.notify_all();
             g.free_cv.notify_all();
         }
@@ -486,6 +669,8 @@ int wmain(int argc, wchar_t** argv)
             g.cv.notify_all();
             g.free_cv.notify_all();
         }
+        if ((i & 15) == 0)
+            UpdateSharedStats(dwab_stream::StreamState::Playing);
         next_tick.QuadPart += frame_ticks;
         QueryPerformanceCounter(&now);
         if (next_tick.QuadPart < now.QuadPart)
@@ -501,6 +686,8 @@ int wmain(int argc, wchar_t** argv)
     uploader.join();
 
     g.renderer.Shutdown();
+    UpdateSharedStats(dwab_stream::StreamState::Stopped);
+    ShutdownSharedState();
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
 

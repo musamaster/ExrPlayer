@@ -65,6 +65,15 @@ bool ReconstructPreparedDwabFrameCuda(
     DecodedFrame& out_frame,
     std::wstring& error);
 
+bool ReconstructPreparedDwabFrameCudaInto(
+    const CudaDwabPreparedFrame& prepared,
+    uint16_t* out_rgba_half,
+    size_t out_rgba_half_count,
+    int& out_width,
+    int& out_height,
+    double& out_decode_ms,
+    std::wstring& error);
+
 bool ReconstructPreparedDwabFrameCudaDevice(
     const CudaDwabPreparedFrame& prepared,
     const void*& device_rgba_half,

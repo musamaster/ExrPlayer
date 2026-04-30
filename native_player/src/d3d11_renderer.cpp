@@ -24,7 +24,7 @@ struct QuadConstants
 {
     float scale_x = 1.0f;
     float scale_y = 1.0f;
-    float pad0 = 0.0f;
+    uint32_t display_transform = 1;
     float pad1 = 0.0f;
 };
 
@@ -32,7 +32,8 @@ constexpr const char* kVertexShader = R"(
 cbuffer QuadConstants : register(b0)
 {
     float2 scale;
-    float2 padding;
+    uint display_transform;
+    float padding;
 };
 
 struct VSOut
@@ -76,6 +77,87 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     return frame_tex.Sample(frame_sampler, uv);
 }
 )";
+
+constexpr const char* kAces13PixelShader = R"(
+Texture2D frame_tex : register(t0);
+SamplerState frame_sampler : register(s0);
+
+float3 AcesCgToLinearSrgb(float3 acescg)
+{
+    return float3(
+        dot(float3( 1.70505, -0.62179, -0.08326), acescg),
+        dot(float3(-0.13026,  1.14080, -0.01055), acescg),
+        dot(float3(-0.02400, -0.12897,  1.15297), acescg));
+}
+
+float3 LinearToDisplaySrgb(float3 linear_rgb)
+{
+    // Temporary realtime display encode. A LUT-backed OCIO path can replace this
+    // later; for now this avoids pow() in the hot presentation shader.
+    return sqrt(saturate(linear_rgb));
+}
+
+float3 AcesFitted(float3 color)
+{
+    // Lightweight ACES RRT+ODT fit suitable for realtime viewport preview.
+    const float a = 2.51;
+    const float b = 0.03;
+    const float c = 2.43;
+    const float d = 0.59;
+    const float e = 0.14;
+    return saturate((color * (a * color + b)) / (color * (c * color + d) + e));
+}
+
+float3 Aces20Preview(float3 color)
+{
+    // Temporary ACES 2.0-ish preview curve: softer shoulder than the ACES 1.x fit.
+    color = max(color, float3(0.0, 0.0, 0.0));
+    float3 compressed = color / (color + 0.72);
+    return saturate(pow(compressed, 1.0 / 1.12));
+}
+
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 sample = frame_tex.Sample(frame_sampler, uv);
+    float3 linear_srgb = AcesCgToLinearSrgb(sample.rgb);
+    float3 display_rgb = AcesFitted(linear_srgb);
+
+    return float4(LinearToDisplaySrgb(display_rgb), sample.a);
+}
+)";
+
+constexpr const char* kAces20PixelShader = R"(
+Texture2D frame_tex : register(t0);
+SamplerState frame_sampler : register(s0);
+
+float3 AcesCgToLinearSrgb(float3 acescg)
+{
+    return float3(
+        dot(float3( 1.70505, -0.62179, -0.08326), acescg),
+        dot(float3(-0.13026,  1.14080, -0.01055), acescg),
+        dot(float3(-0.02400, -0.12897,  1.15297), acescg));
+}
+
+float3 LinearToDisplaySrgb(float3 linear_rgb)
+{
+    return sqrt(saturate(linear_rgb));
+}
+
+float3 Aces20Preview(float3 color)
+{
+    color = max(color, float3(0.0, 0.0, 0.0));
+    float3 compressed = color / (color + 0.72);
+    return saturate(pow(compressed, 1.0 / 1.12));
+}
+
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 sample = frame_tex.Sample(frame_sampler, uv);
+    float3 linear_srgb = AcesCgToLinearSrgb(sample.rgb);
+    float3 display_rgb = Aces20Preview(linear_srgb);
+    return float4(LinearToDisplaySrgb(display_rgb), sample.a);
+}
+)";
 }
 
 bool D3D11Renderer::Initialize(HWND hwnd, std::wstring& error)
@@ -112,6 +194,8 @@ void D3D11Renderer::Shutdown()
     constant_buffer_.Reset();
     sampler_.Reset();
     pixel_shader_.Reset();
+    aces13_pixel_shader_.Reset();
+    aces20_pixel_shader_.Reset();
     vertex_shader_.Reset();
     if (context_)
         context_->ClearState();
@@ -424,9 +508,15 @@ void D3D11Renderer::RenderSlot(size_t slot_index)
     {
         UpdateAspectConstants(texture_width, texture_height);
         ID3D11ShaderResourceView* srv = frame_srv.Get();
+        ID3D11PixelShader* pixel_shader = pixel_shader_.Get();
+        if (display_transform_ == DisplayTransform::Aces13Srgb)
+            pixel_shader = aces13_pixel_shader_.Get();
+        else if (display_transform_ == DisplayTransform::Aces20Srgb)
+            pixel_shader = aces20_pixel_shader_.Get();
+
         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
         context_->VSSetShader(vertex_shader_.Get(), nullptr, 0);
-        context_->PSSetShader(pixel_shader_.Get(), nullptr, 0);
+        context_->PSSetShader(pixel_shader, nullptr, 0);
         context_->VSSetConstantBuffers(0, 1, constant_buffer_.GetAddressOf());
         context_->PSSetShaderResources(0, 1, &srv);
         context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
@@ -463,6 +553,33 @@ D3D11Renderer::RenderStats D3D11Renderer::GetRenderStats() const
 {
     std::scoped_lock lock(render_mutex_);
     return render_stats_;
+}
+
+void D3D11Renderer::SetDisplayTransform(DisplayTransform transform)
+{
+    std::scoped_lock lock(render_mutex_);
+    display_transform_ = transform;
+}
+
+D3D11Renderer::DisplayTransform D3D11Renderer::GetDisplayTransform() const
+{
+    std::scoped_lock lock(render_mutex_);
+    return display_transform_;
+}
+
+const wchar_t* D3D11Renderer::DisplayTransformName(DisplayTransform transform)
+{
+    switch (transform)
+    {
+    case DisplayTransform::Linear:
+        return L"Linear";
+    case DisplayTransform::Aces13Srgb:
+        return L"ACES 1.3 sRGB";
+    case DisplayTransform::Aces20Srgb:
+        return L"ACES 2.0 temp sRGB";
+    default:
+        return L"Unknown";
+    }
 }
 
 bool D3D11Renderer::CreateDeviceAndSwapChain(HWND hwnd, std::wstring& error)
@@ -524,6 +641,8 @@ bool D3D11Renderer::CreatePipeline(std::wstring& error)
 {
     Microsoft::WRL::ComPtr<ID3DBlob> vs_blob;
     Microsoft::WRL::ComPtr<ID3DBlob> ps_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> aces13_ps_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> aces20_ps_blob;
     Microsoft::WRL::ComPtr<ID3DBlob> err_blob;
 
     HRESULT hr = D3DCompile(
@@ -563,6 +682,44 @@ bool D3D11Renderer::CreatePipeline(std::wstring& error)
         return false;
     }
 
+    err_blob.Reset();
+    hr = D3DCompile(
+        kAces13PixelShader,
+        std::strlen(kAces13PixelShader),
+        nullptr,
+        nullptr,
+        nullptr,
+        "main",
+        "ps_5_0",
+        0,
+        0,
+        aces13_ps_blob.GetAddressOf(),
+        err_blob.GetAddressOf());
+    if (FAILED(hr))
+    {
+        error = L"ACES 1.3 pixel shader compile failed: " + Widen(err_blob ? static_cast<const char*>(err_blob->GetBufferPointer()) : "");
+        return false;
+    }
+
+    err_blob.Reset();
+    hr = D3DCompile(
+        kAces20PixelShader,
+        std::strlen(kAces20PixelShader),
+        nullptr,
+        nullptr,
+        nullptr,
+        "main",
+        "ps_5_0",
+        0,
+        0,
+        aces20_ps_blob.GetAddressOf(),
+        err_blob.GetAddressOf());
+    if (FAILED(hr))
+    {
+        error = L"ACES 2.0 pixel shader compile failed: " + Widen(err_blob ? static_cast<const char*>(err_blob->GetBufferPointer()) : "");
+        return false;
+    }
+
     hr = device_->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, vertex_shader_.ReleaseAndGetAddressOf());
     if (FAILED(hr))
     {
@@ -574,6 +731,20 @@ bool D3D11Renderer::CreatePipeline(std::wstring& error)
     if (FAILED(hr))
     {
         error = L"CreatePixelShader failed.";
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(aces13_ps_blob->GetBufferPointer(), aces13_ps_blob->GetBufferSize(), nullptr, aces13_pixel_shader_.ReleaseAndGetAddressOf());
+    if (FAILED(hr))
+    {
+        error = L"CreatePixelShader failed for ACES 1.3.";
+        return false;
+    }
+
+    hr = device_->CreatePixelShader(aces20_ps_blob->GetBufferPointer(), aces20_ps_blob->GetBufferSize(), nullptr, aces20_pixel_shader_.ReleaseAndGetAddressOf());
+    if (FAILED(hr))
+    {
+        error = L"CreatePixelShader failed for ACES 2.0.";
         return false;
     }
 
@@ -643,6 +814,7 @@ void D3D11Renderer::UpdateAspectConstants(int texture_width, int texture_height)
     const float image_aspect = static_cast<float>(texture_width) / static_cast<float>(std::max(texture_height, 1));
 
     QuadConstants constants {};
+    constants.display_transform = static_cast<uint32_t>(display_transform_);
     if (image_aspect > target_aspect)
     {
         constants.scale_x = 1.0f;

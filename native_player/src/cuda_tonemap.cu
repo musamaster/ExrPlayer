@@ -546,3 +546,132 @@ bool CudaCopyRGBAHalfDeviceToD3D11Texture(
     if (!CheckCuda(rc, error, failed_stage)) return false;
     return false;
 }
+
+struct CudaD3D12TextureInterop
+{
+    cudaExternalMemory_t external_memory = nullptr;
+    cudaMipmappedArray_t mipmapped_array = nullptr;
+    cudaArray_t array = nullptr;
+    int width = 0;
+    int height = 0;
+};
+
+void CudaDestroyD3D12TextureInterop(CudaD3D12TextureInterop* interop);
+
+bool CudaCreateD3D12TextureInterop(
+    void* shared_resource_handle,
+    uint64_t allocation_size,
+    int width,
+    int height,
+    CudaD3D12TextureInterop*& out_interop,
+    std::wstring& error)
+{
+    error.clear();
+    out_interop = nullptr;
+    if (!shared_resource_handle)
+    {
+        error = L"D3D12 shared resource handle is null.";
+        AppendLogLine(error);
+        return false;
+    }
+    if (allocation_size == 0 || width <= 0 || height <= 0)
+    {
+        error = L"Invalid D3D12 external memory import dimensions.";
+        AppendLogLine(error);
+        return false;
+    }
+
+    auto* interop = new CudaD3D12TextureInterop();
+    interop->width = width;
+    interop->height = height;
+
+    cudaExternalMemoryHandleDesc memory_desc {};
+    memory_desc.type = cudaExternalMemoryHandleTypeD3D12Resource;
+    memory_desc.handle.win32.handle = shared_resource_handle;
+    memory_desc.size = allocation_size;
+    memory_desc.flags = cudaExternalMemoryDedicated;
+
+    cudaError_t rc = cudaImportExternalMemory(&interop->external_memory, &memory_desc);
+    if (rc == cudaSuccess)
+    {
+        cudaExternalMemoryMipmappedArrayDesc array_desc {};
+        array_desc.offset = 0;
+        array_desc.formatDesc = cudaCreateChannelDesc<ushort4>();
+        array_desc.extent = make_cudaExtent(static_cast<size_t>(width), static_cast<size_t>(height), 0);
+        array_desc.flags = cudaArraySurfaceLoadStore;
+        array_desc.numLevels = 1;
+        rc = cudaExternalMemoryGetMappedMipmappedArray(&interop->mipmapped_array, interop->external_memory, &array_desc);
+    }
+    if (rc == cudaSuccess)
+        rc = cudaGetMipmappedArrayLevel(&interop->array, interop->mipmapped_array, 0);
+
+    if (rc != cudaSuccess)
+    {
+        CudaDestroyD3D12TextureInterop(interop);
+        return CheckCuda(rc, error, L"CUDA D3D12 external memory import failed");
+    }
+
+    out_interop = interop;
+    return true;
+}
+
+bool CudaCopyRGBAHalfDeviceToD3D12Texture(
+    CudaD3D12TextureInterop* interop,
+    const void* device_rgba_half,
+    int width,
+    int height,
+    std::wstring& error)
+{
+    error.clear();
+    if (!interop || !interop->array)
+    {
+        error = L"CUDA D3D12 interop object is not initialized.";
+        AppendLogLine(error);
+        return false;
+    }
+    if (!device_rgba_half)
+    {
+        error = L"CUDA device source pointer is null.";
+        AppendLogLine(error);
+        return false;
+    }
+    if (width != interop->width || height != interop->height)
+    {
+        error = L"CUDA D3D12 copy dimensions do not match imported texture.";
+        AppendLogLine(error);
+        return false;
+    }
+
+    cudaGetLastError();
+    const size_t row_bytes = static_cast<size_t>(width) * 4u * sizeof(uint16_t);
+    cudaError_t rc = cudaMemcpy2DToArray(
+        interop->array,
+        0,
+        0,
+        device_rgba_half,
+        row_bytes,
+        row_bytes,
+        static_cast<size_t>(height),
+        cudaMemcpyDeviceToDevice);
+    if (rc == cudaSuccess)
+        rc = cudaDeviceSynchronize();
+    return CheckCuda(rc, error, L"CUDA D3D12 texture copy failed");
+}
+
+void CudaDestroyD3D12TextureInterop(CudaD3D12TextureInterop* interop)
+{
+    if (!interop)
+        return;
+    if (interop->mipmapped_array)
+    {
+        cudaFreeMipmappedArray(interop->mipmapped_array);
+        interop->mipmapped_array = nullptr;
+        interop->array = nullptr;
+    }
+    if (interop->external_memory)
+    {
+        cudaDestroyExternalMemory(interop->external_memory);
+        interop->external_memory = nullptr;
+    }
+    delete interop;
+}

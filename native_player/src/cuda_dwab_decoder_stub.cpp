@@ -33,6 +33,30 @@ bool ReconstructPreparedDwabFrameCuda(
     return false;
 }
 
+bool ReconstructPreparedDwabFrameCudaInto(
+    const CudaDwabPreparedFrame&,
+    uint16_t*,
+    size_t,
+    int&,
+    int&,
+    double&,
+    std::wstring& error)
+{
+    error = L"CUDA DWAB decoder is not enabled in this build.";
+    return false;
+}
+
+bool ReconstructPreparedDwabFrameCudaDevice(
+    const CudaDwabPreparedFrame&,
+    const void*&,
+    int&,
+    int&,
+    std::wstring& error)
+{
+    error = L"CUDA DWAB decoder is not enabled in this build.";
+    return false;
+}
+
 bool ReconstructPreparedDwabFrameToD3D11Texture(
     const CudaDwabPreparedFrame&,
     ID3D11Texture2D*,

@@ -18,6 +18,13 @@ struct CudaDwabPreparedFrame;
 class D3D11Renderer
 {
 public:
+    enum class DisplayTransform : uint32_t
+    {
+        Linear = 0,
+        Aces13Srgb = 1,
+        Aces20Srgb = 2
+    };
+
     struct RenderStats
     {
         double last_render_ms = 0.0;
@@ -47,6 +54,9 @@ public:
     bool UploadFrame(size_t frame_index, const DecodedFrame& frame, std::wstring& error);
     void Render(size_t frame_index);
     RenderStats GetRenderStats() const;
+    void SetDisplayTransform(DisplayTransform transform);
+    DisplayTransform GetDisplayTransform() const;
+    static const wchar_t* DisplayTransformName(DisplayTransform transform);
 
 private:
     struct TextureSlot
@@ -75,6 +85,7 @@ private:
     uint64_t use_counter_ = 0;
     bool cuda_interop_checked_ = false;
     bool cuda_interop_available_ = false;
+    DisplayTransform display_transform_ = DisplayTransform::Linear;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
@@ -82,6 +93,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vertex_shader_;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> aces13_pixel_shader_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> aces20_pixel_shader_;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constant_buffer_;
 

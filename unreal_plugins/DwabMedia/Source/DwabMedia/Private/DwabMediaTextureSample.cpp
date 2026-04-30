@@ -115,5 +115,18 @@ bool FDwabMediaTextureSample::Convert(FRHICommandListImmediate& RHICmdList, FTex
 	FRHICopyTextureInfo CopyInfo;
 	CopyInfo.Size = FIntVector(Dim.X, Dim.Y, 1);
 	RHICmdList.CopyTexture(Texture, InDstTexture, CopyInfo);
+	static std::atomic<int32> ConvertLogs { 0 };
+	const int32 Count = ConvertLogs.fetch_add(1);
+	if (Count < 16)
+	{
+		UE_LOG(LogDwabMediaTextureSample, Display, TEXT("DWAB media texture copy src=%dx%d dst=%dx%d format=%d output=%dx%d"),
+			Texture->GetSizeX(),
+			Texture->GetSizeY(),
+			InDstTexture->GetSizeX(),
+			InDstTexture->GetSizeY(),
+			static_cast<int32>(Texture->GetFormat()),
+			Dim.X,
+			Dim.Y);
+	}
 	return true;
 }

@@ -306,7 +306,30 @@ bool FDwabExternalStreamReceiver::GetFrameTexture(int32 FrameIndex, FTextureRHIR
 		LastDim = OutDim;
 		LastStride = OutStride;
 		LastFrame = FrameIndex;
+		if (SuccessfulSampleLogCount < 8)
+		{
+			++SuccessfulSampleLogCount;
+			UE_LOG(LogDwabExternalStream, Display, TEXT("DWAB sample texture requested=%d slot=%d slotFrame=%d dim=%dx%d texture=%dx%d format=%d"),
+				FrameIndex,
+				ExactSlot,
+				SlotState.FrameIndex,
+				OutDim.X,
+				OutDim.Y,
+				OutTexture.IsValid() ? OutTexture->GetSizeX() : 0,
+				OutTexture.IsValid() ? OutTexture->GetSizeY() : 0,
+				OutTexture.IsValid() ? static_cast<int32>(OutTexture->GetFormat()) : -1);
+		}
 		return OutTexture.IsValid();
+	}
+
+	if (FailedSampleLogCount < 16)
+	{
+		++FailedSampleLogCount;
+		UE_LOG(LogDwabExternalStream, Warning, TEXT("DWAB sample unavailable requested=%d resident=%d uploads=%llu slotCount=%d"),
+			FrameIndex,
+			Snapshot.ResidentCount,
+			static_cast<unsigned long long>(Snapshot.Uploads),
+			SlotCount);
 	}
 	return false;
 }

@@ -114,10 +114,5 @@ private:
 	int32 FailedExternalSampleLogCount = 0;
 	int32 ControlLogCount = 0;
 	int32 FetchLogCount = 0;
-	uint64 ExternalSamplesReturned = 0;
-	uint64 ExternalExactMisses = 0;
-	uint64 ExternalInvalidSamples = 0;
-	uint64 ExternalRepeatedFrames = 0;
-	uint64 ExternalSkippedFrames = 0;
 	TOptional<int32> ExpectedNextFrame;
 };

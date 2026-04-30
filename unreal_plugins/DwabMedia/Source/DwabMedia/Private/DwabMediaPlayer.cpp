@@ -41,6 +41,11 @@ void FDwabMediaPlayer::Close()
 	FailedExternalSampleLogCount = 0;
 	ControlLogCount = 0;
 	FetchLogCount = 0;
+	ExternalSamplesReturned = 0;
+	ExternalExactMisses = 0;
+	ExternalInvalidSamples = 0;
+	ExternalRepeatedFrames = 0;
+	ExternalSkippedFrames = 0;
 	bAnnouncedVideoFormat = false;
 	EventSink.ReceiveMediaEvent(EMediaEvent::MediaClosed);
 }
@@ -68,7 +73,13 @@ FString FDwabMediaPlayer::GetStats() const
 {
 	if (bUsingExternalStream && ExternalStream)
 	{
-		return ExternalStream->GetStats();
+		return FString::Printf(TEXT("%s playerSamples=%llu exactMisses=%llu invalid=%llu repeated=%llu skipped=%llu"),
+			*ExternalStream->GetStats(),
+			static_cast<unsigned long long>(ExternalSamplesReturned),
+			static_cast<unsigned long long>(ExternalExactMisses),
+			static_cast<unsigned long long>(ExternalInvalidSamples),
+			static_cast<unsigned long long>(ExternalRepeatedFrames),
+			static_cast<unsigned long long>(ExternalSkippedFrames));
 	}
 
 	const FDwabSequenceCacheStats Stats = Cache.GetStats();
@@ -143,6 +154,11 @@ bool FDwabMediaPlayer::Open(const FString& Url, const IMediaOptions* Options, co
 	FailedExternalSampleLogCount = 0;
 	ControlLogCount = 0;
 	FetchLogCount = 0;
+	ExternalSamplesReturned = 0;
+	ExternalExactMisses = 0;
+	ExternalInvalidSamples = 0;
+	ExternalRepeatedFrames = 0;
+	ExternalSkippedFrames = 0;
 	RequestPlaybackWindow(0);
 	EventSink.ReceiveMediaEvent(EMediaEvent::TracksChanged);
 	EventSink.ReceiveMediaEvent(EMediaEvent::MediaOpened);
@@ -705,46 +721,32 @@ bool FDwabMediaPlayer::MakeVideoSample(int32 FrameIndex, const FMediaTimeStamp& 
 		uint32 Stride = 0;
 		if (!ExternalStream->GetFrameTexture(FrameIndex, Texture, Dim, Stride))
 		{
-			if (FailedExternalSampleLogCount < 24)
-			{
-				++FailedExternalSampleLogCount;
-				UE_LOG(LogDwabMediaPlayer, Warning, TEXT("DWAB external exact sample unavailable frame=%d time=%.3f state=%d"),
-					FrameIndex,
-					CurrentTime.GetTotalSeconds(),
-					static_cast<int32>(State));
-			}
+			++ExternalExactMisses;
 			return false;
 		}
 		if (!Texture.IsValid() || Dim.X <= 0 || Dim.Y <= 0 || Stride == 0)
 		{
-			if (FailedExternalSampleLogCount < 24)
-			{
-				++FailedExternalSampleLogCount;
-				UE_LOG(LogDwabMediaPlayer, Warning, TEXT("DWAB external invalid sample frame=%d texture=%s dim=%dx%d stride=%u"),
-					FrameIndex,
-					Texture.IsValid() ? TEXT("valid") : TEXT("null"),
-					Dim.X,
-					Dim.Y,
-					Stride);
-			}
+			++ExternalInvalidSamples;
 			return false;
 		}
 
 		const FTimespan FrameDuration = FTimespan::FromSeconds(ActiveFrameRate().AsInterval());
 		TSharedRef<FDwabMediaTextureSample, ESPMode::ThreadSafe> Sample = MakeShared<FDwabMediaTextureSample, ESPMode::ThreadSafe>();
 		Sample->Initialize(Texture, Dim, Stride, TimeStamp, FrameDuration);
+		if (LastPresentedFrame != INDEX_NONE)
+		{
+			if (FrameIndex == LastPresentedFrame)
+			{
+				++ExternalRepeatedFrames;
+			}
+			else if (FMath::Abs(FrameIndex - LastPresentedFrame) > 1)
+			{
+				++ExternalSkippedFrames;
+			}
+		}
 		LastPresentedFrame = FrameIndex;
 		OutSample = Sample;
-		if (SuccessfulExternalSampleLogCount < 16)
-		{
-			++SuccessfulExternalSampleLogCount;
-			UE_LOG(LogDwabMediaPlayer, Display, TEXT("DWAB external sample frame=%d ts=%.3f texture=%dx%d format=%d"),
-				FrameIndex,
-				TimeStamp.Time.GetTotalSeconds(),
-				Texture->GetSizeX(),
-				Texture->GetSizeY(),
-				static_cast<int32>(Texture->GetFormat()));
-		}
+		++ExternalSamplesReturned;
 		return true;
 	}
 

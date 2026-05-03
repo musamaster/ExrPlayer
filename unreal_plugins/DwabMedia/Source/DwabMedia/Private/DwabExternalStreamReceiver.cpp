@@ -177,7 +177,7 @@ bool FDwabExternalStreamReceiver::StartExternalStreamer(const FString& SequenceP
 	}
 
 	const FString Params = FString::Printf(
-		TEXT("\"%s\" --serve --parent-pid %u"),
+		TEXT("\"%s\" --serve --bc6u --parent-pid %u"),
 		*FPaths::ConvertRelativePathToFull(SequencePath),
 		FPlatformProcess::GetCurrentProcessId());
 	uint32 ProcessId = 0;

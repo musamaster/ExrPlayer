@@ -19,6 +19,13 @@ enum class EStreamState : uint32
 	Error = 4
 };
 
+enum class ETextureFormat : uint32
+{
+	Unknown = 0,
+	Rgba16Float = 1,
+	Bc6u = 2
+};
+
 struct FSlotState
 {
 	int32 FrameIndex = -1;
@@ -58,7 +65,8 @@ struct FSharedState
 	int32 RequestedFrame = 0;
 	uint32 RequestFlags = 0;
 	uint64 RequestSerial = 0;
-	uint64 Reserved0 = 0;
+	uint32 TextureFormat = static_cast<uint32>(ETextureFormat::Unknown);
+	uint32 CompressionFlags = 0;
 
 	double LastPrepareMs = 0.0;
 	double LastUploadMs = 0.0;

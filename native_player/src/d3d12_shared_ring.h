@@ -16,6 +16,12 @@ struct CudaD3D12TextureInterop;
 class D3D12SharedTextureRing
 {
 public:
+    enum class OutputFormat
+    {
+        Rgba16Float,
+        Bc6u
+    };
+
     struct SlotInfo
     {
         std::wstring shared_name;
@@ -29,6 +35,7 @@ public:
         int height,
         size_t slot_count,
         const std::wstring& stream_name,
+        OutputFormat output_format,
         std::wstring& error);
     void Shutdown();
 
@@ -46,6 +53,8 @@ public:
     double LastCudaCopyMs() const { return last_cuda_copy_ms_; }
     double LastBc6DispatchMs() const { return last_bc6_dispatch_ms_; }
     double LastGpuWaitMs() const { return last_gpu_wait_ms_; }
+    OutputFormat Format() const { return output_format_; }
+    DXGI_FORMAT DxgiFormat() const;
 
 private:
     struct Slot
@@ -57,7 +66,7 @@ private:
     };
 
     bool CreateDevice(std::wstring& error);
-    bool CreateCompressionResources(std::wstring& error);
+    bool CreateUploadResources(std::wstring& error);
     bool CreateSlot(size_t slot_index, Slot& slot, const std::wstring& stream_name, std::wstring& error);
     bool EnsureSlotCreated(size_t slot_index, std::wstring& error);
     bool CompileCompressor(std::wstring& error);
@@ -67,6 +76,7 @@ private:
     int height_ = 0;
     int block_width_ = 0;
     int block_height_ = 0;
+    OutputFormat output_format_ = OutputFormat::Bc6u;
     std::wstring stream_name_;
     uint64_t upload_count_ = 0;
     double last_upload_ms_ = 0.0;

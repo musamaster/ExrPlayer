@@ -30,6 +30,7 @@ struct Options
     std::wstring stream_leaf = L"Front";
     int fps = 60;
     bool launch_sidecar = true;
+    std::wstring texture_format = L"bc6u";
 };
 
 struct SharedView
@@ -133,10 +134,22 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.fps = std::max(1, _wtoi(argv[++i]));
         }
+        else if (arg == L"--bc6u")
+        {
+            options.texture_format = L"bc6u";
+        }
+        else if (arg == L"--rgba16f")
+        {
+            options.texture_format = L"rgba16f";
+        }
+        else if ((arg == L"--format" || arg == L"--texture-format") && i + 1 < argc)
+        {
+            options.texture_format = argv[++i];
+        }
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -159,7 +172,8 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
 bool LaunchSidecar(const Options& options, ProcessHandle& out_process, std::wstring& error)
 {
     const std::filesystem::path sidecar = ExeDirectory() / L"dwab_d3d12_streamer.exe";
-    std::wstring command = Quote(sidecar.wstring()) + L" " + Quote(options.folder.wstring()) + L" --serve";
+    std::wstring command = Quote(sidecar.wstring()) + L" " + Quote(options.folder.wstring()) +
+        L" --serve --format " + Quote(options.texture_format);
 
     STARTUPINFOW startup {};
     startup.cb = sizeof(startup);
@@ -280,6 +294,12 @@ int CountContiguousReady(const dwab_stream::SharedState& shared, int start_frame
     return count;
 }
 
+const wchar_t* TextureFormatName(uint32_t format)
+{
+    return format == static_cast<uint32_t>(dwab_stream::TextureFormat::Bc6u) ? L"bc6u" :
+        format == static_cast<uint32_t>(dwab_stream::TextureFormat::Rgba16Float) ? L"rgba16f" : L"unknown";
+}
+
 class D3D12StreamRenderer
 {
 public:
@@ -308,6 +328,35 @@ public:
             CloseHandle(fence_event_);
             fence_event_ = nullptr;
         }
+    }
+
+    bool Resize(std::wstring& error)
+    {
+        if (!swapchain_)
+            return true;
+
+        RECT rc {};
+        GetClientRect(hwnd_, &rc);
+        const UINT width = static_cast<UINT>(std::max<LONG>(1, rc.right - rc.left));
+        const UINT height = static_cast<UINT>(std::max<LONG>(1, rc.bottom - rc.top));
+        if (width == backbuffer_width_ && height == backbuffer_height_)
+            return true;
+
+        WaitForGpu();
+        for (auto& buffer : backbuffers_)
+            buffer.Reset();
+        rtv_heap_.Reset();
+        std::fill(std::begin(frame_fence_values_), std::end(frame_fence_values_), 0);
+
+        HRESULT hr = swapchain_->ResizeBuffers(kBackBufferCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"ResizeBuffers", hr);
+            return false;
+        }
+        backbuffer_width_ = width;
+        backbuffer_height_ = height;
+        return CreateRenderTargets(error);
     }
 
     bool RenderTexture(const wchar_t* texture_name, uint32_t width, uint32_t height, std::wstring& error)
@@ -352,9 +401,18 @@ public:
 
         RECT rc {};
         GetClientRect(hwnd_, &rc);
+        const float client_width = static_cast<float>(std::max<LONG>(1, rc.right - rc.left));
+        const float client_height = static_cast<float>(std::max<LONG>(1, rc.bottom - rc.top));
+        const float source_width = static_cast<float>(std::max<uint32_t>(1, width));
+        const float source_height = static_cast<float>(std::max<uint32_t>(1, height));
+        const float scale = std::min(client_width / source_width, client_height / source_height);
+        const float draw_width = std::max(1.0f, source_width * scale);
+        const float draw_height = std::max(1.0f, source_height * scale);
         D3D12_VIEWPORT viewport {};
-        viewport.Width = static_cast<float>(std::max<LONG>(1, rc.right - rc.left));
-        viewport.Height = static_cast<float>(std::max<LONG>(1, rc.bottom - rc.top));
+        viewport.TopLeftX = (client_width - draw_width) * 0.5f;
+        viewport.TopLeftY = (client_height - draw_height) * 0.5f;
+        viewport.Width = draw_width;
+        viewport.Height = draw_height;
         viewport.MaxDepth = 1.0f;
         D3D12_RECT scissor { 0, 0, std::max<LONG>(1, rc.right - rc.left), std::max<LONG>(1, rc.bottom - rc.top) };
         list_->RSSetViewports(1, &viewport);
@@ -381,9 +439,12 @@ public:
         queue_->ExecuteCommandLists(1, lists);
         swapchain_->Present(1, 0);
         SignalFrame(backbuffer_index);
-        (void)width;
-        (void)height;
         return true;
+    }
+
+    bool IsReady() const
+    {
+        return device_ && swapchain_ && pipeline_;
     }
 
 private:
@@ -455,10 +516,12 @@ private:
             return false;
         }
         swapchain1.As(&swapchain_);
+        backbuffer_width_ = desc.Width;
+        backbuffer_height_ = desc.Height;
         return true;
     }
 
-    bool CreateTargets(std::wstring& error)
+    bool CreateRenderTargets(std::wstring& error)
     {
         D3D12_DESCRIPTOR_HEAP_DESC rtv_desc {};
         rtv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -481,12 +544,19 @@ private:
             }
             device_->CreateRenderTargetView(backbuffers_[i].Get(), nullptr, RtvHandle(i));
         }
+        return true;
+    }
+
+    bool CreateTargets(std::wstring& error)
+    {
+        if (!CreateRenderTargets(error))
+            return false;
 
         D3D12_DESCRIPTOR_HEAP_DESC srv_desc {};
         srv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         srv_desc.NumDescriptors = 1;
         srv_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-        hr = device_->CreateDescriptorHeap(&srv_desc, IID_PPV_ARGS(srv_heap_.GetAddressOf()));
+        HRESULT hr = device_->CreateDescriptorHeap(&srv_desc, IID_PPV_ARGS(srv_heap_.GetAddressOf()));
         if (FAILED(hr))
         {
             error = HresultMessage(L"CreateDescriptorHeap(SRV)", hr);
@@ -727,6 +797,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     ComPtr<ID3D12Resource> backbuffers_[kBackBufferCount];
     std::map<std::wstring, ComPtr<ID3D12Resource>> textures_;
     UINT rtv_stride_ = 0;
+    UINT backbuffer_width_ = 0;
+    UINT backbuffer_height_ = 0;
     uint64_t fence_value_ = 0;
     uint64_t frame_fence_values_[kBackBufferCount] {};
     HANDLE fence_event_ = nullptr;
@@ -806,6 +878,7 @@ void UpdateTitle(HWND hwnd)
     title << L"D3D12 Sidecar Minimal Player  frame " << g_app->current_frame
           << L"  " << (g_app->playing ? L"playing" : L"paused")
           << L"  fps " << static_cast<int>(g_app->measured_fps + 0.5)
+          << L"  fmt " << TextureFormatName(g_app->snapshot.texture_format)
           << L"  resident " << g_app->snapshot.resident_count << L"/" << g_app->snapshot.active_window
           << L"  misses " << g_app->misses
           << L"  underruns " << g_app->underruns;
@@ -841,6 +914,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
             RenderFrame(WrapFrame(g_app->current_frame - 1, total));
             return 0;
+        }
+        return 0;
+
+    case WM_SIZE:
+        if (g_app && g_app->renderer.IsReady() && wparam != SIZE_MINIMIZED)
+        {
+            std::wstring error;
+            if (!g_app->renderer.Resize(error))
+                std::wcerr << L"resize failed: " << error << L"\n";
+            else
+                RenderCurrentFrame();
         }
         return 0;
 

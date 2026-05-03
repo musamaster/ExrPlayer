@@ -19,6 +19,13 @@ enum class StreamState : uint32_t
     Error = 4
 };
 
+enum class TextureFormat : uint32_t
+{
+    Unknown = 0,
+    Rgba16Float = 1,
+    Bc6u = 2
+};
+
 struct SlotState
 {
     int32_t frame_index = -1;
@@ -58,7 +65,8 @@ struct SharedState
     int32_t requested_frame = 0;
     uint32_t request_flags = 0;
     uint64_t request_serial = 0;
-    uint64_t reserved0 = 0;
+    uint32_t texture_format = static_cast<uint32_t>(TextureFormat::Unknown);
+    uint32_t compression_flags = 0;
 
     double last_prepare_ms = 0.0;
     double last_upload_ms = 0.0;

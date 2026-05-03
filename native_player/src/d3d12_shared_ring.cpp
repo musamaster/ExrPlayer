@@ -129,6 +129,7 @@ bool D3D12SharedTextureRing::Initialize(
     int height,
     size_t slot_count,
     const std::wstring& stream_name,
+    OutputFormat output_format,
     std::wstring& error)
 {
     Shutdown();
@@ -143,6 +144,7 @@ bool D3D12SharedTextureRing::Initialize(
     block_width_ = static_cast<int>(DivideRoundUp(static_cast<uint32_t>(width_), kBcBlockSize));
     block_height_ = static_cast<int>(DivideRoundUp(static_cast<uint32_t>(height_), kBcBlockSize));
     stream_name_ = stream_name;
+    output_format_ = output_format;
     if (!CreateDevice(error))
         return false;
 
@@ -216,6 +218,12 @@ void D3D12SharedTextureRing::Shutdown()
     last_bc6_dispatch_ms_ = 0.0;
     last_gpu_wait_ms_ = 0.0;
     stream_name_.clear();
+    output_format_ = OutputFormat::Bc6u;
+}
+
+DXGI_FORMAT D3D12SharedTextureRing::DxgiFormat() const
+{
+    return output_format_ == OutputFormat::Bc6u ? DXGI_FORMAT_BC6H_UF16 : DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
 bool D3D12SharedTextureRing::CreateDevice(std::wstring& error)
@@ -262,7 +270,7 @@ bool D3D12SharedTextureRing::CreateDevice(std::wstring& error)
         return false;
     }
 
-    return CreateCompressionResources(error);
+    return CreateUploadResources(error);
 }
 
 bool D3D12SharedTextureRing::CompileCompressor(std::wstring& error)
@@ -359,9 +367,9 @@ bool D3D12SharedTextureRing::CompileCompressor(std::wstring& error)
     return true;
 }
 
-bool D3D12SharedTextureRing::CreateCompressionResources(std::wstring& error)
+bool D3D12SharedTextureRing::CreateUploadResources(std::wstring& error)
 {
-    if (!CompileCompressor(error))
+    if (output_format_ == OutputFormat::Bc6u && !CompileCompressor(error))
         return false;
 
     D3D12_HEAP_PROPERTIES default_heap {};
@@ -393,25 +401,31 @@ bool D3D12SharedTextureRing::CreateCompressionResources(std::wstring& error)
     if (!CudaCreateD3D12TextureInterop(source_shared_handle_, source_allocation_size_, width_, height_, source_cuda_interop_, error))
         return false;
 
-    D3D12_RESOURCE_DESC target_desc {};
-    target_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    target_desc.Width = static_cast<UINT64>(block_width_);
-    target_desc.Height = static_cast<UINT>(block_height_);
-    target_desc.DepthOrArraySize = 1;
-    target_desc.MipLevels = 1;
-    target_desc.Format = DXGI_FORMAT_R32G32B32A32_UINT;
-    target_desc.SampleDesc.Count = 1;
-    target_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    target_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    hr = device_->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &target_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(compress_target_.GetAddressOf()));
-    if (FAILED(hr))
+    if (output_format_ == OutputFormat::Bc6u)
     {
-        error = HresultMessage(L"CreateCommittedResource(BC6H blocks)", hr);
-        return false;
+        D3D12_RESOURCE_DESC target_desc {};
+        target_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        target_desc.Width = static_cast<UINT64>(block_width_);
+        target_desc.Height = static_cast<UINT>(block_height_);
+        target_desc.DepthOrArraySize = 1;
+        target_desc.MipLevels = 1;
+        target_desc.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+        target_desc.SampleDesc.Count = 1;
+        target_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        target_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        hr = device_->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE, &target_desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(compress_target_.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CreateCommittedResource(BC6H blocks)", hr);
+            return false;
+        }
     }
 
-    copy_row_pitch_ = Align256(static_cast<uint32_t>(block_width_) * 16u);
-    copy_buffer_size_ = static_cast<uint64_t>(copy_row_pitch_) * static_cast<uint64_t>(block_height_);
+    copy_row_pitch_ = output_format_ == OutputFormat::Bc6u
+        ? Align256(static_cast<uint32_t>(block_width_) * 16u)
+        : Align256(static_cast<uint32_t>(width_) * 8u);
+    copy_buffer_size_ = static_cast<uint64_t>(copy_row_pitch_) * static_cast<uint64_t>(
+        output_format_ == OutputFormat::Bc6u ? block_height_ : height_);
     D3D12_RESOURCE_DESC buffer_desc {};
     buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     buffer_desc.Width = copy_buffer_size_;
@@ -427,31 +441,34 @@ bool D3D12SharedTextureRing::CreateCompressionResources(std::wstring& error)
         return false;
     }
 
-    D3D12_DESCRIPTOR_HEAP_DESC heap_desc {};
-    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heap_desc.NumDescriptors = 2;
-    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    hr = device_->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(descriptor_heap_.GetAddressOf()));
-    if (FAILED(hr))
+    if (output_format_ == OutputFormat::Bc6u)
     {
-        error = HresultMessage(L"CreateDescriptorHeap(BC6H)", hr);
-        return false;
+        D3D12_DESCRIPTOR_HEAP_DESC heap_desc {};
+        heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heap_desc.NumDescriptors = 2;
+        heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hr = device_->CreateDescriptorHeap(&heap_desc, IID_PPV_ARGS(descriptor_heap_.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CreateDescriptorHeap(BC6H)", hr);
+            return false;
+        }
+        descriptor_stride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = descriptor_heap_->GetCPUDescriptorHandleForHeapStart();
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MipLevels = 1;
+        device_->CreateShaderResourceView(source_texture_.Get(), &srv, cpu);
+
+        cpu.ptr += descriptor_stride_;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
+        uav.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device_->CreateUnorderedAccessView(compress_target_.Get(), nullptr, &uav, cpu);
     }
-    descriptor_stride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-
-    D3D12_CPU_DESCRIPTOR_HANDLE cpu = descriptor_heap_->GetCPUDescriptorHandleForHeapStart();
-    D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srv.Texture2D.MipLevels = 1;
-    device_->CreateShaderResourceView(source_texture_.Get(), &srv, cpu);
-
-    cpu.ptr += descriptor_stride_;
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav {};
-    uav.Format = DXGI_FORMAT_R32G32B32A32_UINT;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    device_->CreateUnorderedAccessView(compress_target_.Get(), nullptr, &uav, cpu);
 
     D3D12_HEAP_PROPERTIES upload_heap {};
     upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -483,7 +500,7 @@ bool D3D12SharedTextureRing::CreateSlot(size_t slot_index, Slot& slot, const std
     desc.Height = static_cast<UINT>(height_);
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
-    desc.Format = DXGI_FORMAT_BC6H_UF16;
+    desc.Format = DxgiFormat();
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
@@ -587,6 +604,51 @@ bool D3D12SharedTextureRing::UploadPreparedCudaToSlot(
         return false;
     last_cuda_copy_ms_ = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - mark).count();
+
+    if (output_format_ == OutputFormat::Rgba16Float)
+    {
+        HRESULT hr = allocator_->Reset();
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CommandAllocator Reset(RGBA16F)", hr);
+            return false;
+        }
+        hr = command_list_->Reset(allocator_.Get(), nullptr);
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CommandList Reset(RGBA16F)", hr);
+            return false;
+        }
+
+        D3D12_RESOURCE_BARRIER pre[] {
+            Transition(source_texture_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            Transition(slots_[slot_index].texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)
+        };
+        command_list_->ResourceBarrier(static_cast<UINT>(sizeof(pre) / sizeof(pre[0])), pre);
+
+        command_list_->CopyResource(slots_[slot_index].texture.Get(), source_texture_.Get());
+
+        D3D12_RESOURCE_BARRIER post[] {
+            Transition(source_texture_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+            Transition(slots_[slot_index].texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)
+        };
+        command_list_->ResourceBarrier(static_cast<UINT>(sizeof(post) / sizeof(post[0])), post);
+
+        mark = std::chrono::high_resolution_clock::now();
+        if (!ExecuteAndWait(error))
+            return false;
+        last_gpu_wait_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - mark).count();
+        last_bc6_dispatch_ms_ = 0.0;
+
+        Slot& slot = slots_[slot_index];
+        slot.info.frame_index = frame_index;
+        slot.info.ready = true;
+        slot.info.upload_serial = ++upload_count_;
+        last_upload_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - started).count();
+        return true;
+    }
 
     ShaderConstants constants {};
     constants.screen_size_rcp[0] = 1.0f / static_cast<float>(std::max(1, width_));

@@ -52,6 +52,7 @@ struct State
     int upload_cursor = 0;
     DWORD parent_pid = 0;
     HANDLE parent_process = nullptr;
+    D3D12SharedTextureRing::OutputFormat output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
 };
 
 State g;
@@ -84,6 +85,18 @@ int PrepareWindowSize()
     if (total <= 0)
         return 0;
     return std::min<int>(total, std::max<int>(ActiveWindowSize(), kPrepareAheadFrames));
+}
+
+dwab_stream::TextureFormat ProtocolTextureFormat()
+{
+    return g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u
+        ? dwab_stream::TextureFormat::Bc6u
+        : dwab_stream::TextureFormat::Rgba16Float;
+}
+
+const wchar_t* OutputFormatName()
+{
+    return g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u ? L"bc6u" : L"rgba16f";
 }
 
 int ForwardDistance(int from_frame, int to_frame)
@@ -197,6 +210,8 @@ bool InitShared(const std::wstring& name, const std::filesystem::path& folder, s
     g.shared->slot_count = static_cast<uint32_t>(std::min<size_t>(g.ring.SlotCount(), dwab_stream::kMaxSlots));
     g.shared->direct_gpu_textures = 3u;
     g.shared->state = static_cast<uint32_t>(dwab_stream::StreamState::Caching);
+    g.shared->texture_format = static_cast<uint32_t>(ProtocolTextureFormat());
+    g.shared->compression_flags = g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u ? 1u : 0u;
     CopyWideTruncated(g.shared->stream_name, dwab_stream::kMaxNameChars, name);
     CopyWideTruncated(g.shared->sequence_path, dwab_stream::kMaxPathChars, folder.wstring());
     for (size_t i = 0; i < g.ring.SlotCount() && i < dwab_stream::kMaxSlots; ++i)
@@ -427,6 +442,25 @@ int wmain(int argc, wchar_t** argv)
         {
             g.parent_pid = static_cast<DWORD>(_wtoi(argv[++i]));
         }
+        else if (arg == L"--bc6u")
+        {
+            g.output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
+        }
+        else if (arg == L"--rgba16f")
+        {
+            g.output_format = D3D12SharedTextureRing::OutputFormat::Rgba16Float;
+        }
+        else if ((arg == L"--format" || arg == L"--texture-format") && (i + 1) < argc)
+        {
+            std::wstring value = argv[++i];
+            std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+            if (value == L"bc6u" || value == L"bc6h" || value == L"bc6h_uf16")
+                g.output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
+            else if (value == L"rgba16f" || value == L"float16" || value == L"half")
+                g.output_format = D3D12SharedTextureRing::OutputFormat::Rgba16Float;
+            else
+                std::wcerr << L"warning: unknown texture format '" << value << L"', keeping " << OutputFormatName() << L"\n";
+        }
         else if (!serve)
         {
             max_frames = std::max(1, _wtoi(argv[i]));
@@ -435,6 +469,7 @@ int wmain(int argc, wchar_t** argv)
 
     std::wcerr << L"dwab d3d12 streamer starting folder=" << folder.wstring()
                << L" serve=" << (serve ? L"true" : L"false")
+               << L" format=" << OutputFormatName()
                << L" parentPid=" << g.parent_pid << L"\n";
 
     if (g.parent_pid != 0)
@@ -458,8 +493,9 @@ int wmain(int argc, wchar_t** argv)
 
     const std::wstring stream_name = MakeStreamName(folder);
     const size_t ring_slots = std::min<size_t>(kRingSlots, std::max<size_t>(1, g.probe.files.size()));
-    std::wcerr << L"initializing d3d12 ring metadata slots=" << ring_slots << L"...\n";
-    if (!g.ring.Initialize(g.probe.first_frame.width, g.probe.first_frame.height, ring_slots, stream_name, error))
+    std::wcerr << L"initializing d3d12 ring metadata slots=" << ring_slots
+               << L" format=" << OutputFormatName() << L"...\n";
+    if (!g.ring.Initialize(g.probe.first_frame.width, g.probe.first_frame.height, ring_slots, stream_name, g.output_format, error))
     {
         std::wcerr << L"d3d12 ring failed: " << error << L"\n";
         return 3;

@@ -2,10 +2,12 @@
 #include "cuda_dwab_decoder.h"
 #include "cuda_tonemap.h"
 #include <d3dcompiler.h>
+#include <dxgi1_4.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 
 #pragma comment(lib, "d3d11.lib")
@@ -14,6 +16,11 @@
 
 namespace
 {
+constexpr double kResidentVramBudgetFraction = 0.68;
+constexpr double kTextureAllocationSafetyFactor = 1.12;
+constexpr size_t kMinFrameCapacity = 48;
+constexpr size_t kMaxFrameCapacity = 168;
+
 std::wstring Widen(const char* text)
 {
     if (!text) return L"";
@@ -787,22 +794,40 @@ void D3D11Renderer::CreateRenderTarget()
 size_t D3D11Renderer::EstimateFrameCapacity(int frame_width, int frame_height, size_t total_frames) const
 {
     if (!device_ || frame_width <= 0 || frame_height <= 0)
-        return std::min<size_t>(128, std::max<size_t>(32, total_frames));
+        return std::min<size_t>(kMaxFrameCapacity, std::max<size_t>(kMinFrameCapacity, total_frames));
 
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
     Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
     DXGI_ADAPTER_DESC desc {};
     if (FAILED(device_.As(&dxgi_device)) || FAILED(dxgi_device->GetAdapter(adapter.GetAddressOf())) || FAILED(adapter->GetDesc(&desc)))
-        return std::min<size_t>(128, std::max<size_t>(32, total_frames));
+        return std::min<size_t>(kMaxFrameCapacity, std::max<size_t>(kMinFrameCapacity, total_frames));
 
     const size_t bytes_per_frame =
         static_cast<size_t>(frame_width) * static_cast<size_t>(frame_height) * 8u;
     if (bytes_per_frame == 0)
-        return std::min<size_t>(128, std::max<size_t>(32, total_frames));
+        return std::min<size_t>(kMaxFrameCapacity, std::max<size_t>(kMinFrameCapacity, total_frames));
 
-    const size_t usable_vram = static_cast<size_t>(desc.DedicatedVideoMemory * 85ull / 100ull);
-    const size_t vram_frames = usable_vram / bytes_per_frame;
-    const size_t bounded = std::clamp<size_t>(vram_frames, 64, 1024);
+    uint64_t budget_bytes = static_cast<uint64_t>(desc.DedicatedVideoMemory);
+    uint64_t current_usage_bytes = 0;
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+    if (SUCCEEDED(adapter.As(&adapter3)))
+    {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info {};
+        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+        {
+            budget_bytes = info.Budget > 0 ? info.Budget : budget_bytes;
+            current_usage_bytes = info.CurrentUsage;
+        }
+    }
+
+    const double guarded_budget = static_cast<double>(budget_bytes) * kResidentVramBudgetFraction;
+    const double live_usage = static_cast<double>(std::min(current_usage_bytes, budget_bytes));
+    const double available_bytes = std::max(0.0, guarded_budget - live_usage);
+    const double guarded_frame_bytes = static_cast<double>(bytes_per_frame) * kTextureAllocationSafetyFactor;
+    const size_t vram_frames = guarded_frame_bytes > 0.0
+        ? static_cast<size_t>(available_bytes / guarded_frame_bytes)
+        : kMinFrameCapacity;
+    const size_t bounded = std::clamp<size_t>(vram_frames, kMinFrameCapacity, kMaxFrameCapacity);
     return std::min(total_frames, bounded);
 }
 

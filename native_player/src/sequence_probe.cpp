@@ -7,7 +7,9 @@
 #include <OpenEXR/ImfInputFile.h>
 
 #include <algorithm>
+#include <cwctype>
 #include <cstring>
+#include <map>
 
 using namespace OPENEXR_IMF_NAMESPACE;
 
@@ -32,6 +34,24 @@ std::wstring CompressionToString(Compression c)
     default: return L"UNKNOWN";
     }
 }
+
+bool IsDigitsOnly(const std::wstring& text)
+{
+    if (text.empty())
+        return false;
+    return std::all_of(text.begin(), text.end(), [](wchar_t ch) {
+        return std::iswdigit(ch) != 0;
+    });
+}
+
+std::wstring SequenceStemKey(const std::filesystem::path& path)
+{
+    const std::wstring stem = path.stem().wstring();
+    const size_t dot = stem.find_last_of(L'.');
+    if (dot != std::wstring::npos && IsDigitsOnly(stem.substr(dot + 1)))
+        return stem.substr(0, dot);
+    return stem;
+}
 }
 
 bool ProbeSequenceFolder(
@@ -44,20 +64,35 @@ bool ProbeSequenceFolder(
 
     try
     {
+        std::map<std::wstring, std::vector<std::filesystem::path>> groups;
         for (const auto& entry : std::filesystem::directory_iterator(folder))
         {
             if (!entry.is_regular_file()) continue;
             const auto ext = entry.path().extension().wstring();
             if (ext == L".exr" || ext == L".EXR")
-                result.files.push_back(entry.path());
+                groups[SequenceStemKey(entry.path())].push_back(entry.path());
         }
 
-        std::sort(result.files.begin(), result.files.end());
-        if (result.files.empty())
+        if (groups.empty())
         {
             error = L"No EXR files found in the folder.";
             return false;
         }
+
+        auto best = groups.begin();
+        for (auto it = groups.begin(); it != groups.end(); ++it)
+        {
+            std::sort(it->second.begin(), it->second.end());
+            if (it->second.size() > best->second.size())
+                best = it;
+        }
+
+        result.selected_stem = best->first;
+        result.files = best->second;
+        size_t total_files = 0;
+        for (const auto& group : groups)
+            total_files += group.second.size();
+        result.ignored_files = total_files - result.files.size();
 
         result.first_frame.path = result.files.front();
         InputFile file(result.first_frame.path.string().c_str());

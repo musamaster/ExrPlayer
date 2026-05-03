@@ -445,8 +445,10 @@ bool FDwabExternalStreamReceiver::ImportSlotTexture(int32 SlotIndex, const DwabS
 		return false;
 	}
 
+	const D3D12_RESOURCE_DESC ResourceDesc = Resource->GetDesc();
+	const EPixelFormat PixelFormat = ResourceDesc.Format == DXGI_FORMAT_BC6H_UF16 ? PF_BC6H : PF_FloatRGBA;
 	FTextureRHIRef Texture = D3D12RHI->RHICreateTexture2DFromResource(
-		PF_FloatRGBA,
+		PixelFormat,
 		TexCreate_ShaderResource,
 		FClearValueBinding::None,
 		Resource.Get());

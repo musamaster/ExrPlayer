@@ -17,6 +17,8 @@ struct SequenceProbeResult
 {
     std::vector<std::filesystem::path> files;
     SequenceFrameInfo first_frame;
+    std::wstring selected_stem;
+    size_t ignored_files = 0;
     bool is_dwab = false;
 };
 

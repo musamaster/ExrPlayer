@@ -24,6 +24,12 @@ constexpr UINT_PTR TIMER_TITLE = 1;
 constexpr int kSeamPrimeCount = 8;
 constexpr int kDecodePauseRunway = 30;
 constexpr int kDecodeResumeRunway = 12;
+constexpr int kCudaUploadThrottleHighGap = 4;
+constexpr int kCudaUploadThrottleLowGap = 5;
+constexpr DWORD kConservePreparedSlotsMemoryLoad = 76;
+constexpr DWORD kTrimPreparedSlotMemoryLoad = 84;
+constexpr DWORD kTightTextureMemoryLoad = 86;
+constexpr DWORD kConserveTextureMemoryLoad = 78;
 constexpr bool kUseCudaD3DInteropUpload = true;
 
 enum PipelineFrameState : uint8_t
@@ -92,6 +98,48 @@ struct AppState
 };
 
 std::unique_ptr<AppState> g_app;
+
+DWORD SystemMemoryLoadPercent()
+{
+    MEMORYSTATUSEX status {};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status))
+        return 0;
+    return status.dwMemoryLoad;
+}
+
+int ChoosePreparedSlotCount(int cpu_workers)
+{
+    const DWORD load = SystemMemoryLoadPercent();
+    if (load >= kTrimPreparedSlotMemoryLoad)
+        return std::max(8, cpu_workers / 2);
+    if (load >= kConservePreparedSlotsMemoryLoad)
+        return std::max(12, cpu_workers);
+    return std::max(20, cpu_workers + 4);
+}
+
+size_t ChooseTextureCapacityHint()
+{
+    const DWORD load = SystemMemoryLoadPercent();
+    if (load >= kTightTextureMemoryLoad)
+        return 72;
+    if (load >= kConserveTextureMemoryLoad)
+        return 112;
+    return 168;
+}
+
+void ReturnPipelineSlotLocked(int slot_id)
+{
+    if (!g_app || slot_id < 0)
+        return;
+
+    if (SystemMemoryLoadPercent() >= kTrimPreparedSlotMemoryLoad &&
+        static_cast<size_t>(slot_id) < g_app->pipeline_slots.size())
+    {
+        g_app->pipeline_slots[static_cast<size_t>(slot_id)] = std::make_shared<CudaDwabPreparedFrame>();
+    }
+    g_app->pipeline_free_slots.push_back(slot_id);
+}
 
 int WrapFrame(int frame_index)
 {
@@ -369,7 +417,8 @@ bool UploadPreparedFrameToRing(int frame_index, const CudaDwabPreparedFrame& pre
             static_cast<size_t>(slot),
             static_cast<size_t>(frame_index),
             prepared,
-            error);
+            error,
+            [slot] { RetireSlotBeforeUpload(slot); });
         if (!uploaded)
         {
             DecodedFrame decoded;
@@ -617,8 +666,8 @@ bool ShouldThrottleCudaUpload()
         return false;
 
     const int runway = CountForwardResident(g_app->current_frame.load(), window);
-    const int high_water = std::max(1, window - 4);
-    const int low_water = std::max(1, window - 16);
+    const int high_water = std::max(1, window - kCudaUploadThrottleHighGap);
+    const int low_water = std::max(1, window - kCudaUploadThrottleLowGap);
 
     if (g_app->upload_throttled.load())
     {
@@ -637,6 +686,14 @@ void WaitForUploadPacingSlot()
 {
     if (!g_app || !g_app->playing.load())
         return;
+
+    const int window = ActiveWindowSize();
+    if (window > 0)
+    {
+        const int runway = CountForwardResident(g_app->current_frame.load(), window);
+        if (runway < std::max(1, window - kCudaUploadThrottleLowGap))
+            return;
+    }
 
     const int seen_epoch = g_app->present_epoch.load(std::memory_order_acquire);
     std::unique_lock lock(g_app->present_mutex);
@@ -705,7 +762,7 @@ void ReleaseOneStalePreparedFrameLocked()
         g_app->pipeline_prepared_slot[static_cast<size_t>(frame)] = -1;
         g_app->pipeline_ready[static_cast<size_t>(frame)] = PipelineMissing;
         if (slot_id >= 0)
-            g_app->pipeline_free_slots.push_back(slot_id);
+            ReturnPipelineSlotLocked(slot_id);
         return;
     }
 }
@@ -715,7 +772,7 @@ void StartCudaPipeline()
     const int total = static_cast<int>(g_app->probe.files.size());
     const unsigned int hw = std::thread::hardware_concurrency();
     const int cpu_workers = std::max(4, std::min(16, hw > 0 ? static_cast<int>(hw) - 2 : 12));
-    const int prepared_slots = std::max(20, cpu_workers + 4);
+    const int prepared_slots = ChoosePreparedSlotCount(cpu_workers);
 
     g_app->pipeline_slots.reserve(static_cast<size_t>(prepared_slots));
     g_app->pipeline_free_slots.reserve(static_cast<size_t>(prepared_slots));
@@ -750,7 +807,7 @@ void StartCudaPipeline()
                     frame = g_app->pipeline_slots[static_cast<size_t>(slot_id)];
                     index = FindPipelinePrepareJobLocked();
                     if (index < 0)
-                        g_app->pipeline_free_slots.push_back(slot_id);
+                        ReturnPipelineSlotLocked(slot_id);
                 }
                 if (index < 0)
                 {
@@ -780,7 +837,7 @@ void StartCudaPipeline()
                     {
                         g_app->pipeline_failed[static_cast<size_t>(index)] = 1;
                         ++g_app->pipeline_failures;
-                        g_app->pipeline_free_slots.push_back(slot_id);
+                        ReturnPipelineSlotLocked(slot_id);
                         OutputDebugStringW((L"PrepareDwabFrameCudaInput failed: " + error + L"\n").c_str());
                     }
                     g_app->pipeline_ready[static_cast<size_t>(index)] = ok ? PipelinePrepared : PipelineMissing;
@@ -865,7 +922,7 @@ void StartCudaPipeline()
             {
                 std::scoped_lock lock(g_app->pipeline_mutex);
                 if (slot_id >= 0)
-                    g_app->pipeline_free_slots.push_back(slot_id);
+                    ReturnPipelineSlotLocked(slot_id);
                 g_app->pipeline_ready[static_cast<size_t>(index)] = PipelineMissing;
             }
             frame.reset();
@@ -1275,7 +1332,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR cmd_line, int show_cmd)
         g_app->probe.first_frame.width,
         g_app->probe.first_frame.height,
         g_app->probe.files.size(),
-        static_cast<size_t>(112));
+        ChooseTextureCapacityHint());
     g_app->slot_count = g_app->renderer->FrameCapacity();
     g_app->slot_to_frame.assign(g_app->slot_count, -1);
     g_app->frame_map_count = g_app->probe.files.size();

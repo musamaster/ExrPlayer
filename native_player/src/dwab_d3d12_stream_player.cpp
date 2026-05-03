@@ -267,6 +267,19 @@ int FindReadySlot(const dwab_stream::SharedState& shared, int frame)
     return -1;
 }
 
+int CountContiguousReady(const dwab_stream::SharedState& shared, int start_frame, int max_count)
+{
+    const int total = std::max<int>(1, static_cast<int>(shared.frame_count));
+    int count = 0;
+    for (; count < max_count; ++count)
+    {
+        const int frame = WrapFrame(start_frame + count, total);
+        if (FindReadySlot(shared, frame) < 0)
+            break;
+    }
+    return count;
+}
+
 class D3D12StreamRenderer
 {
 public:
@@ -305,7 +318,7 @@ public:
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srv.Format = texture->GetDesc().Format;
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(texture.Get(), &srv, srv_heap_->GetCPUDescriptorHandleForHeapStart());
@@ -731,24 +744,25 @@ struct App
     bool quit = false;
     int presented = 0;
     int misses = 0;
+    int underruns = 0;
     std::chrono::steady_clock::time_point fps_started = std::chrono::steady_clock::now();
     double measured_fps = 0.0;
 };
 
 App* g_app = nullptr;
 
-void RenderCurrentFrame()
+bool RenderFrame(int frame)
 {
     if (!g_app || !g_app->stream.shared)
-        return;
+        return false;
 
-    RequestFrame(*g_app->stream.shared, g_app->current_frame);
+    RequestFrame(*g_app->stream.shared, frame);
     ReadStableSnapshot(g_app->stream.shared, g_app->snapshot, 100);
-    const int slot = FindReadySlot(g_app->snapshot, g_app->current_frame);
+    const int slot = FindReadySlot(g_app->snapshot, frame);
     if (slot < 0)
     {
         ++g_app->misses;
-        return;
+        return false;
     }
 
     std::wstring error;
@@ -760,10 +774,11 @@ void RenderCurrentFrame()
             error))
     {
         ++g_app->misses;
-        std::wcerr << L"render failed frame=" << g_app->current_frame << L": " << error << L"\n";
-        return;
+        std::wcerr << L"render failed frame=" << frame << L": " << error << L"\n";
+        return false;
     }
 
+    g_app->current_frame = frame;
     ++g_app->presented;
     const auto now = std::chrono::steady_clock::now();
     const double elapsed = std::chrono::duration<double>(now - g_app->fps_started).count();
@@ -773,6 +788,14 @@ void RenderCurrentFrame()
         g_app->presented = 0;
         g_app->fps_started = now;
     }
+    return true;
+}
+
+void RenderCurrentFrame()
+{
+    if (!g_app)
+        return;
+    RenderFrame(g_app->current_frame);
 }
 
 void UpdateTitle(HWND hwnd)
@@ -784,7 +807,8 @@ void UpdateTitle(HWND hwnd)
           << L"  " << (g_app->playing ? L"playing" : L"paused")
           << L"  fps " << static_cast<int>(g_app->measured_fps + 0.5)
           << L"  resident " << g_app->snapshot.resident_count << L"/" << g_app->snapshot.active_window
-          << L"  misses " << g_app->misses;
+          << L"  misses " << g_app->misses
+          << L"  underruns " << g_app->underruns;
     SetWindowTextW(hwnd, title.str().c_str());
 }
 
@@ -809,15 +833,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         if (wparam == VK_RIGHT)
         {
             const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
-            g_app->current_frame = WrapFrame(g_app->current_frame + 1, total);
-            RenderCurrentFrame();
+            RenderFrame(WrapFrame(g_app->current_frame + 1, total));
             return 0;
         }
         if (wparam == VK_LEFT)
         {
             const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
-            g_app->current_frame = WrapFrame(g_app->current_frame - 1, total);
-            RenderCurrentFrame();
+            RenderFrame(WrapFrame(g_app->current_frame - 1, total));
             return 0;
         }
         return 0;
@@ -865,7 +887,8 @@ int wmain(int argc, wchar_t** argv)
                std::chrono::steady_clock::now() - warmup_started).count() < 5000)
     {
         ReadStableSnapshot(app.stream.shared, app.snapshot, 100);
-        if (FindReadySlot(app.snapshot, 0) >= 0)
+        const int warmup_target = std::min<int>(300, std::max<int>(1, app.snapshot.active_window));
+        if (CountContiguousReady(app.snapshot, 0, warmup_target) >= warmup_target)
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -919,8 +942,16 @@ int wmain(int argc, wchar_t** argv)
         if (app.playing && now >= next_tick)
         {
             const int total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
-            app.current_frame = WrapFrame(app.current_frame + 1, total);
-            RenderCurrentFrame();
+            const int next_frame = WrapFrame(app.current_frame + 1, total);
+            RequestFrame(*app.stream.shared, next_frame);
+            ReadStableSnapshot(app.stream.shared, app.snapshot, 10);
+            if (FindReadySlot(app.snapshot, next_frame) >= 0)
+                RenderFrame(next_frame);
+            else
+            {
+                ++app.misses;
+                ++app.underruns;
+            }
             next_tick += std::chrono::microseconds(1000000 / std::max(1, app.options.fps));
             if (std::chrono::steady_clock::now() > next_tick + std::chrono::milliseconds(250))
                 next_tick = std::chrono::steady_clock::now();

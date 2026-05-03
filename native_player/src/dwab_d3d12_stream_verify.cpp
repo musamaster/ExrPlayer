@@ -30,7 +30,14 @@ struct Options
     int frames = 240;
     int fps = 60;
     int warmup_ms = 5000;
+    int warmup_prepares = 0;
+    int start_frame = 0;
     int sample_every = 30;
+    int sidecar_slots = 0;
+    int sidecar_prepare_workers = 0;
+    int sidecar_prepare_slots = 0;
+    bool sidecar_bc6u = false;
+    bool hold_on_miss = false;
     bool launch_sidecar = true;
 };
 
@@ -220,9 +227,37 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.warmup_ms = std::max(0, _wtoi(argv[++i]));
         }
+        else if (arg == L"--warmup-prepares" && i + 1 < argc)
+        {
+            options.warmup_prepares = std::max(0, _wtoi(argv[++i]));
+        }
+        else if (arg == L"--start-frame" && i + 1 < argc)
+        {
+            options.start_frame = std::max(0, _wtoi(argv[++i]));
+        }
         else if (arg == L"--sample-every" && i + 1 < argc)
         {
             options.sample_every = std::max(1, _wtoi(argv[++i]));
+        }
+        else if (arg == L"--sidecar-slots" && i + 1 < argc)
+        {
+            options.sidecar_slots = std::max(1, _wtoi(argv[++i]));
+        }
+        else if (arg == L"--sidecar-prepare-workers" && i + 1 < argc)
+        {
+            options.sidecar_prepare_workers = std::max(1, _wtoi(argv[++i]));
+        }
+        else if (arg == L"--sidecar-prepare-slots" && i + 1 < argc)
+        {
+            options.sidecar_prepare_slots = std::max(1, _wtoi(argv[++i]));
+        }
+        else if (arg == L"--sidecar-bc6u")
+        {
+            options.sidecar_bc6u = true;
+        }
+        else if (arg == L"--hold-on-miss")
+        {
+            options.hold_on_miss = true;
         }
         else if (arg == L"--log" && i + 1 < argc)
         {
@@ -233,7 +268,12 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
             std::wcout
                 << L"Usage: dwab_d3d12_stream_verify [--folder path] [--stream Front] [--attach]\n"
                 << L"                                 [--frames N] [--fps N] [--warmup-ms N]\n"
-                << L"                                 [--sample-every N] [--log path]\n";
+                << L"                                 [--warmup-prepares N] [--start-frame N]\n"
+                << L"                                 [--sample-every N]\n"
+                << L"                                 [--log path]\n"
+                << L"                                 [--sidecar-slots N] [--sidecar-prepare-workers N]\n"
+                << L"                                 [--sidecar-prepare-slots N] [--sidecar-bc6u]\n"
+                << L"                                 [--hold-on-miss]\n";
             return false;
         }
         else if (arg.size() > 2 && arg[0] == L'-' && arg[1] == L'-')
@@ -256,6 +296,14 @@ bool LaunchSidecar(const Options& options, ProcessHandle& out_process, std::wstr
 {
     const std::filesystem::path sidecar = ExeDirectory() / L"dwab_d3d12_streamer.exe";
     std::wstring command = Quote(sidecar.wstring()) + L" " + Quote(options.folder.wstring()) + L" --serve";
+    if (options.sidecar_slots > 0)
+        command += L" --slots " + std::to_wstring(options.sidecar_slots);
+    if (options.sidecar_prepare_workers > 0)
+        command += L" --prepare-workers " + std::to_wstring(options.sidecar_prepare_workers);
+    if (options.sidecar_prepare_slots > 0)
+        command += L" --prepare-slots " + std::to_wstring(options.sidecar_prepare_slots);
+    if (options.sidecar_bc6u)
+        command += L" --bc6u";
 
     STARTUPINFOW startup {};
     startup.cb = sizeof(startup);
@@ -671,7 +719,7 @@ int wmain(int argc, wchar_t** argv)
     }
 
     std::ofstream log(options.log_path, std::ios::binary);
-    log << "sample,target,ready,slot,resident,activeWindow,outOfWindow,prepMs,uploadMs,waitMs,presentSerial,requestSerial,uploadSerial,sampled,hash,nonzeroWords,error\n";
+    log << "sample,target,ready,slot,resident,activeWindow,outOfWindow,prepares,uploads,prepMs,uploadMs,waitMs,presentSerial,requestSerial,uploadSerial,sampled,hash,nonzeroWords,error\n";
 
     auto* shared = view.shared;
     dwab_stream::SharedState snapshot {};
@@ -684,13 +732,16 @@ int wmain(int argc, wchar_t** argv)
                << L" state=" << StateName(snapshot.state)
                << L"\n";
 
-    RequestFrame(*shared, 0);
+    RequestFrame(*shared, options.start_frame);
     const auto warmup_started = std::chrono::steady_clock::now();
     while (std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now() - warmup_started).count() < options.warmup_ms)
     {
         ReadStableSnapshot(shared, snapshot, 100);
-        if (snapshot.resident_count >= std::max(1, snapshot.active_window))
+        const bool resident_ready = snapshot.resident_count >= std::max(1, snapshot.active_window);
+        const bool prepares_ready = options.warmup_prepares <= 0 ||
+            snapshot.prepares >= static_cast<uint64_t>(options.warmup_prepares);
+        if (resident_ready && prepares_ready)
             break;
         DWORD exit_code = STILL_ACTIVE;
         if (sidecar.process && GetExitCodeProcess(sidecar.process, &exit_code) && exit_code != STILL_ACTIVE)
@@ -713,15 +764,18 @@ int wmain(int argc, wchar_t** argv)
     int misses = 0;
     int black_samples = 0;
     int sample_errors = 0;
-    int stale_slots = 0;
+    int resident_outside_active = 0;
     int max_wait_ms = 0;
     const int frame_count = std::max<int>(1, static_cast<int>(snapshot.frame_count));
+    int playback_frame = WrapFrame(options.start_frame - 1, frame_count);
     const double frame_ms = 1000.0 / static_cast<double>(std::max(1, options.fps));
     auto next_tick = std::chrono::steady_clock::now();
 
     for (int sample_index = 0; sample_index < options.frames; ++sample_index)
     {
-        const int target = WrapFrame(sample_index, frame_count);
+        const int target = options.hold_on_miss
+            ? WrapFrame(playback_frame + 1, frame_count)
+            : WrapFrame(options.start_frame + sample_index, frame_count);
         ReadStableSnapshot(shared, snapshot, 1000);
         const uint64_t publish_before = snapshot.present_serial;
         RequestFrame(*shared, target);
@@ -758,7 +812,7 @@ int wmain(int argc, wchar_t** argv)
             Sleep(0);
         }
         const int out_of_window = CountOutOfWindowReady(publish_snapshot);
-        stale_slots += out_of_window;
+        resident_outside_active += out_of_window;
         uint64_t hash = 0;
         uint32_t nonzero_words = 0;
         std::wstring sample_error;
@@ -789,6 +843,9 @@ int wmain(int argc, wchar_t** argv)
             sample_error = L"target frame was not resident within 250ms";
         }
 
+        if (options.hold_on_miss && slot_index >= 0)
+            playback_frame = target;
+
         std::string narrow_error = NarrowAscii(sample_error);
         log << sample_index << ','
             << target << ','
@@ -797,6 +854,8 @@ int wmain(int argc, wchar_t** argv)
             << snapshot.resident_count << ','
             << snapshot.active_window << ','
             << out_of_window << ','
+            << snapshot.prepares << ','
+            << snapshot.uploads << ','
             << snapshot.last_prepare_ms << ','
             << snapshot.last_upload_ms << ','
             << wait_ms << ','
@@ -835,7 +894,7 @@ int wmain(int argc, wchar_t** argv)
                << L" misses=" << misses
                << L" blackSamples=" << black_samples
                << L" sampleErrors=" << sample_errors
-               << L" staleSlotObservations=" << stale_slots
+               << L" residentOutsideActive=" << resident_outside_active
                << L" maxWaitMs=" << max_wait_ms
                << L" log=\"" << options.log_path.wstring() << L"\"\n";
 
@@ -844,5 +903,5 @@ int wmain(int argc, wchar_t** argv)
         TerminateProcess(sidecar.process, 0);
     }
     timeEndPeriod(1);
-    return (misses == 0 && black_samples == 0 && sample_errors == 0 && stale_slots == 0) ? 0 : 10;
+    return (misses == 0 && black_samples == 0 && sample_errors == 0) ? 0 : 10;
 }

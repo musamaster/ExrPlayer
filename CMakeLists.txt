@@ -19,6 +19,8 @@ endif()
 
 find_package(OpenEXR CONFIG REQUIRED)
 
+set(EXR_PLAYER_VCPKG_LIB_DIR "${CMAKE_SOURCE_DIR}/vcpkg_installed/x64-windows/lib")
+
 set(EXR_PLAYER_COMMON_DEFINES
   UNICODE
   _UNICODE
@@ -56,7 +58,7 @@ function(configure_exr_player_target target_name)
       "${OPENEXR_CORE_INTERNAL_DIR}/memory.c"
     )
     target_include_directories(${target_name} PRIVATE "${OPENEXR_CORE_INTERNAL_DIR}")
-    target_link_libraries(${target_name} PRIVATE CUDA::cudart deflate)
+    target_link_libraries(${target_name} PRIVATE CUDA::cudart "${EXR_PLAYER_VCPKG_LIB_DIR}/deflate.lib")
     target_compile_definitions(${target_name} PRIVATE EXR_PLAYER_HAS_CUDA=1)
     set_target_properties(${target_name} PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
     target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--allow-unsupported-compiler>)
@@ -110,6 +112,11 @@ add_executable(dwab_d3d12_streamer
   native_player/src/sequence_probe.cpp
 )
 configure_exr_player_target(dwab_d3d12_streamer)
+add_custom_command(TARGET dwab_d3d12_streamer POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_SOURCE_DIR}/native_player/third_party/GPURealTimeBC6H/bin/compress.hlsl"
+    "$<TARGET_FILE_DIR:dwab_d3d12_streamer>/compress.hlsl"
+)
 
 add_executable(dwab_d3d12_stream_verify
   native_player/src/dwab_d3d12_stream_verify.cpp

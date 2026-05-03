@@ -42,6 +42,10 @@ public:
     const SlotInfo& GetSlotInfo(size_t slot_index) const { return slots_[slot_index].info; }
     uint64_t UploadCount() const { return upload_count_; }
     double LastUploadMs() const { return last_upload_ms_; }
+    double LastReconstructMs() const { return last_reconstruct_ms_; }
+    double LastCudaCopyMs() const { return last_cuda_copy_ms_; }
+    double LastBc6DispatchMs() const { return last_bc6_dispatch_ms_; }
+    double LastGpuWaitMs() const { return last_gpu_wait_ms_; }
 
 private:
     struct Slot
@@ -50,18 +54,46 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> texture;
         HANDLE shared_handle = nullptr;
         uint64_t allocation_size = 0;
-        CudaD3D12TextureInterop* cuda_interop = nullptr;
     };
 
     bool CreateDevice(std::wstring& error);
+    bool CreateCompressionResources(std::wstring& error);
     bool CreateSlot(size_t slot_index, Slot& slot, const std::wstring& stream_name, std::wstring& error);
     bool EnsureSlotCreated(size_t slot_index, std::wstring& error);
+    bool CompileCompressor(std::wstring& error);
+    bool ExecuteAndWait(std::wstring& error);
 
     int width_ = 0;
     int height_ = 0;
+    int block_width_ = 0;
+    int block_height_ = 0;
     std::wstring stream_name_;
     uint64_t upload_count_ = 0;
     double last_upload_ms_ = 0.0;
+    double last_reconstruct_ms_ = 0.0;
+    double last_cuda_copy_ms_ = 0.0;
+    double last_bc6_dispatch_ms_ = 0.0;
+    double last_gpu_wait_ms_ = 0.0;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator_;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
+    HANDLE fence_event_ = nullptr;
+    uint64_t fence_value_ = 0;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> root_signature_;
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_state_;
+    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> descriptor_heap_;
+    UINT descriptor_stride_ = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> source_texture_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> compress_target_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> copy_buffer_;
+    uint32_t copy_row_pitch_ = 0;
+    uint64_t copy_buffer_size_ = 0;
+    Microsoft::WRL::ComPtr<ID3D12Resource> constant_buffer_;
+    uint8_t* mapped_constants_ = nullptr;
+    HANDLE source_shared_handle_ = nullptr;
+    uint64_t source_allocation_size_ = 0;
+    CudaD3D12TextureInterop* source_cuda_interop_ = nullptr;
     std::vector<Slot> slots_;
 };

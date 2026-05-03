@@ -23,6 +23,10 @@ namespace
 {
 enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4 };
 constexpr int kReservedSlot = -2;
+constexpr int kRingSlots = 512;
+constexpr int kPrepareSlots = 96;
+constexpr int kPrepareWorkers = 24;
+constexpr int kPrepareAheadFrames = 1024;
 
 struct State
 {
@@ -72,6 +76,14 @@ int ActiveWindowSize()
     if (total <= 0)
         return 0;
     return std::min<int>(total, std::max<int>(1, static_cast<int>(g.ring.SlotCount()) - 4));
+}
+
+int PrepareWindowSize()
+{
+    const int total = static_cast<int>(g.states.size());
+    if (total <= 0)
+        return 0;
+    return std::min<int>(total, std::max<int>(ActiveWindowSize(), kPrepareAheadFrames));
 }
 
 int ForwardDistance(int from_frame, int to_frame)
@@ -183,7 +195,7 @@ bool InitShared(const std::wstring& name, const std::filesystem::path& folder, s
     g.shared->height = static_cast<uint32_t>(g.probe.first_frame.height);
     g.shared->frame_count = static_cast<uint32_t>(g.probe.files.size());
     g.shared->slot_count = static_cast<uint32_t>(std::min<size_t>(g.ring.SlotCount(), dwab_stream::kMaxSlots));
-    g.shared->direct_gpu_textures = 2u;
+    g.shared->direct_gpu_textures = 3u;
     g.shared->state = static_cast<uint32_t>(dwab_stream::StreamState::Caching);
     CopyWideTruncated(g.shared->stream_name, dwab_stream::kMaxNameChars, name);
     CopyWideTruncated(g.shared->sequence_path, dwab_stream::kMaxPathChars, folder.wstring());
@@ -248,7 +260,7 @@ int FindPrepareJobLocked()
 {
     const int total = static_cast<int>(g.states.size());
     const int start = RequestedFrame();
-    const int window = ActiveWindowSize();
+    const int window = PrepareWindowSize();
     for (int offset = 0; offset < window; ++offset)
     {
         const int frame = WrapFrame(start + offset);
@@ -445,7 +457,7 @@ int wmain(int argc, wchar_t** argv)
                << L" size=" << g.probe.first_frame.width << L"x" << g.probe.first_frame.height << L"\n";
 
     const std::wstring stream_name = MakeStreamName(folder);
-    const size_t ring_slots = std::min<size_t>(144, std::max<size_t>(1, g.probe.files.size()));
+    const size_t ring_slots = std::min<size_t>(kRingSlots, std::max<size_t>(1, g.probe.files.size()));
     std::wcerr << L"initializing d3d12 ring metadata slots=" << ring_slots << L"...\n";
     if (!g.ring.Initialize(g.probe.first_frame.width, g.probe.first_frame.height, ring_slots, stream_name, error))
     {
@@ -466,7 +478,7 @@ int wmain(int argc, wchar_t** argv)
     g.slot_to_frame.assign(g.ring.SlotCount(), -1);
     g.prepared.resize(g.probe.files.size());
     g.prepared_slot.assign(g.probe.files.size(), -1);
-    for (int i = 0; i < 24; ++i)
+    for (int i = 0; i < kPrepareSlots; ++i)
     {
         g.slots.push_back(std::make_shared<CudaDwabPreparedFrame>());
         g.free_slots.push_back(i);
@@ -476,7 +488,7 @@ int wmain(int argc, wchar_t** argv)
     std::wcout << L"shared textures: " << ring_slots << L" size=" << g.probe.first_frame.width << L"x" << g.probe.first_frame.height << L"\n";
 
     std::vector<std::thread> workers;
-    for (int i = 0; i < 12; ++i)
+    for (int i = 0; i < kPrepareWorkers; ++i)
         workers.emplace_back(PrepareWorker);
     std::thread uploader(UploadWorker);
 
@@ -507,7 +519,11 @@ int wmain(int argc, wchar_t** argv)
             std::wcout << L"uploaded=" << uploaded
                        << L" prepares=" << g.prepares.load()
                        << L" prepMs=" << g.last_prepare_ms.load()
-                       << L" uploadMs=" << g.ring.LastUploadMs() << L"\n";
+                       << L" uploadMs=" << g.ring.LastUploadMs()
+                       << L" reconstructMs=" << g.ring.LastReconstructMs()
+                       << L" cudaCopyMs=" << g.ring.LastCudaCopyMs()
+                       << L" bc6GpuWaitMs=" << g.ring.LastBc6DispatchMs()
+                       << L"\n";
         }
         if (!serve && uploaded >= std::min<int>(max_frames, static_cast<int>(g.probe.files.size())))
             break;

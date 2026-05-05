@@ -27,7 +27,9 @@ extern "C" {
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -178,9 +180,34 @@ struct LibdeflateDecompressor
     LibdeflateDecompressor& operator=(const LibdeflateDecompressor&) = delete;
 };
 
+constexpr int kFastHufMaxCodeLen = 58;
+constexpr int kFastHufTableBits = 12;
+constexpr int kFastHufIndexShift = 64 - kFastHufTableBits;
+constexpr uint32_t kFastHufShortZeroRun = 59;
+constexpr uint32_t kFastHufLongZeroRun = 63;
+constexpr uint32_t kFastHufShortestLongRun = 2 + kFastHufLongZeroRun - kFastHufShortZeroRun;
+
+struct CachedFastHufDecoder
+{
+    int rle_symbol = 0;
+    uint32_t num_symbols = 0;
+    uint8_t min_code_length = 255;
+    uint8_t max_code_length = 0;
+    uint32_t id_to_symbol[65537] {};
+    uint64_t lj_base[kFastHufMaxCodeLen + 2] {};
+    uint64_t lj_offset[kFastHufMaxCodeLen + 1] {};
+    int table_symbol[1 << kFastHufTableBits] {};
+    uint8_t table_code_len[1 << kFastHufTableBits] {};
+    uint64_t table_min = 0xffffffffffffffffull;
+    std::vector<uint8_t> table_bytes;
+    uint32_t im = 0;
+    uint32_t iM = 0;
+};
+
 using Clock = std::chrono::high_resolution_clock;
 
 bool DecodeChunkPayload(ChunkDecodeWork& work);
+bool UseCachedHuf();
 
 class ChunkThreadPool
 {
@@ -432,6 +459,14 @@ uint16_t ReadLE16(const uint8_t* data)
     return static_cast<uint16_t>(data[0] | (static_cast<uint16_t>(data[1]) << 8));
 }
 
+uint32_t ReadLE32(const uint8_t* data)
+{
+    return static_cast<uint32_t>(data[0]) |
+        (static_cast<uint32_t>(data[1]) << 8) |
+        (static_cast<uint32_t>(data[2]) << 16) |
+        (static_cast<uint32_t>(data[3]) << 24);
+}
+
 uint64_t ReadLE64(const uint8_t* data)
 {
     uint64_t value = 0;
@@ -483,6 +518,484 @@ bool ParseDwaSections(const uint8_t* data, size_t size, DwaChunkSections& out)
     if (size > 8)
         return ParseDwaSectionsAt(data + 8, size - 8, out);
     return false;
+}
+
+uint64_t HashHufTable(uint32_t im, uint32_t iM, const uint8_t* table, size_t table_size)
+{
+    uint64_t hash = 1469598103934665603ull;
+    auto mix = [&](uint8_t value) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    };
+    for (int shift = 0; shift < 32; shift += 8)
+        mix(static_cast<uint8_t>(im >> shift));
+    for (int shift = 0; shift < 32; shift += 8)
+        mix(static_cast<uint8_t>(iM >> shift));
+    for (size_t i = 0; i < table_size; ++i)
+        mix(table[i]);
+    return hash;
+}
+
+uint64_t ReadBE64Safe(const uint8_t* data)
+{
+    uint64_t value = 0;
+    for (int i = 0; i < 8; ++i)
+        value = (value << 8) | static_cast<uint64_t>(data[i]);
+    return value;
+}
+
+uint64_t FastHufReadBits(int num_bits, uint64_t& bits, int& bit_count, const uint8_t*& cursor)
+{
+    while (bit_count < num_bits)
+    {
+        bits = (bits << 8) | static_cast<uint64_t>(*cursor++);
+        bit_count += 8;
+    }
+    bit_count -= num_bits;
+    return (bits >> bit_count) & ((1ull << num_bits) - 1ull);
+}
+
+void FastHufRefill(
+    uint64_t& buffer,
+    int num_bits,
+    uint64_t& buffer_back,
+    int& buffer_back_bits,
+    const uint8_t*& cursor,
+    uint64_t& bits_left)
+{
+    int need_bits = 0;
+    do
+    {
+        if (num_bits > 0)
+        {
+            need_bits = 64 - num_bits;
+            buffer |= buffer_back >> num_bits;
+            if (buffer_back_bits >= need_bits)
+            {
+                buffer_back <<= need_bits;
+                buffer_back_bits -= need_bits;
+                break;
+            }
+            num_bits += buffer_back_bits;
+            buffer_back_bits = 0;
+        }
+        else
+        {
+            buffer = buffer_back;
+            num_bits = buffer_back_bits;
+            buffer_back_bits = 0;
+        }
+
+        if (buffer_back_bits <= 0)
+        {
+            if (bits_left >= 64)
+            {
+                buffer_back = ReadBE64Safe(cursor);
+                buffer_back_bits = 64;
+                cursor += sizeof(uint64_t);
+                bits_left -= 64;
+            }
+            else
+            {
+                uint64_t shift = 56;
+                buffer_back = 0;
+                buffer_back_bits = 64;
+                while (bits_left >= 8)
+                {
+                    buffer_back |= static_cast<uint64_t>(*cursor++) << shift;
+                    shift -= 8;
+                    bits_left -= 8;
+                }
+                if (bits_left > 0)
+                {
+                    buffer_back |= static_cast<uint64_t>(*cursor++) << shift;
+                    bits_left = 0;
+                }
+            }
+        }
+    } while (num_bits < 64);
+}
+
+bool BuildCachedFastHufDecoder(
+    CachedFastHufDecoder& decoder,
+    const uint8_t* table,
+    size_t table_size,
+    uint32_t im,
+    uint32_t iM)
+{
+    if (!table || table_size == 0 || im > iM || iM > 65536)
+        return false;
+
+    uint64_t base[kFastHufMaxCodeLen + 1];
+    uint64_t offset[kFastHufMaxCodeLen + 1];
+    size_t code_count[kFastHufMaxCodeLen + 1];
+    uint64_t mapping[kFastHufMaxCodeLen + 1];
+    for (int i = 0; i <= kFastHufMaxCodeLen; ++i)
+    {
+        base[i] = 0xffffffffffffffffull;
+        offset[i] = 0;
+        code_count[i] = 0;
+        mapping[i] = static_cast<uint64_t>(-1);
+    }
+
+    decoder.rle_symbol = static_cast<int>(iM);
+    decoder.num_symbols = 0;
+    decoder.min_code_length = 255;
+    decoder.max_code_length = 0;
+    decoder.im = im;
+    decoder.iM = iM;
+
+    const uint8_t* cursor = table;
+    const uint8_t* end = table + table_size;
+    uint64_t bits = 0;
+    int bit_count = 0;
+
+    for (uint64_t symbol = im; symbol <= static_cast<uint64_t>(iM); ++symbol)
+    {
+        if (cursor >= end)
+            return false;
+        const uint64_t code_len = FastHufReadBits(6, bits, bit_count, cursor);
+        if (code_len < kFastHufShortZeroRun)
+        {
+            if (code_len == 0)
+                continue;
+            if (code_len > kFastHufMaxCodeLen)
+                return false;
+            decoder.min_code_length = std::min<uint8_t>(decoder.min_code_length, static_cast<uint8_t>(code_len));
+            decoder.max_code_length = std::max<uint8_t>(decoder.max_code_length, static_cast<uint8_t>(code_len));
+            ++code_count[code_len];
+        }
+        else if (code_len == kFastHufLongZeroRun)
+        {
+            if (cursor >= end)
+                return false;
+            symbol += FastHufReadBits(8, bits, bit_count, cursor) + kFastHufShortestLongRun - 1;
+        }
+        else
+        {
+            symbol += code_len - kFastHufShortZeroRun + 1;
+        }
+        if (symbol > static_cast<uint64_t>(iM))
+            return false;
+    }
+
+    for (int i = 0; i < kFastHufMaxCodeLen; ++i)
+        decoder.num_symbols += static_cast<uint32_t>(code_count[i]);
+    if (decoder.num_symbols == 0 || decoder.num_symbols > 65537)
+        return false;
+
+    double count_tmp[kFastHufMaxCodeLen + 1] {};
+    for (int len = decoder.min_code_length; len <= decoder.max_code_length; ++len)
+    {
+        count_tmp[len] = static_cast<double>(code_count[len]) *
+            static_cast<double>(2ll << (decoder.max_code_length - len));
+    }
+    for (int len = decoder.min_code_length; len <= decoder.max_code_length; ++len)
+    {
+        double tmp = 0.0;
+        for (int k = len + 1; k <= decoder.max_code_length; ++k)
+            tmp += count_tmp[k];
+        tmp /= static_cast<double>(2ll << (decoder.max_code_length - len));
+        base[len] = static_cast<uint64_t>(std::ceil(tmp));
+    }
+
+    offset[decoder.max_code_length] = 0;
+    for (int i = decoder.max_code_length - 1; i >= decoder.min_code_length; --i)
+        offset[i] = offset[i + 1] + code_count[i + 1];
+
+    for (int i = decoder.min_code_length; i <= decoder.max_code_length; ++i)
+        mapping[i] = offset[i];
+
+    cursor = table;
+    bits = 0;
+    bit_count = 0;
+    for (uint64_t symbol = im; symbol <= static_cast<uint64_t>(iM); ++symbol)
+    {
+        const uint64_t code_len = FastHufReadBits(6, bits, bit_count, cursor);
+        if (code_len < kFastHufShortZeroRun)
+        {
+            if (code_len == 0)
+                continue;
+            if (mapping[code_len] >= decoder.num_symbols)
+                return false;
+            decoder.id_to_symbol[mapping[code_len]++] = static_cast<uint32_t>(symbol);
+        }
+        else if (code_len == kFastHufLongZeroRun)
+        {
+            symbol += FastHufReadBits(8, bits, bit_count, cursor) + kFastHufShortestLongRun - 1;
+        }
+        else
+        {
+            symbol += code_len - kFastHufShortZeroRun + 1;
+        }
+    }
+
+    for (int i = 0; i <= kFastHufMaxCodeLen; ++i)
+        decoder.lj_base[i] = (base[i] != 0xffffffffffffffffull) ? (base[i] << (64 - i)) : 0xffffffffffffffffull;
+    decoder.lj_base[kFastHufMaxCodeLen + 1] = 0;
+    decoder.lj_offset[0] = offset[0] - decoder.lj_base[0];
+    for (int i = 1; i <= kFastHufMaxCodeLen; ++i)
+        decoder.lj_offset[i] = offset[i] - (decoder.lj_base[i] >> (64 - i));
+
+    for (uint64_t i = 0; i < (1ull << kFastHufTableBits); ++i)
+    {
+        const uint64_t value = i << kFastHufIndexShift;
+        decoder.table_symbol[i] = 0xffff;
+        decoder.table_code_len[i] = 0;
+        for (int code_len = decoder.min_code_length; code_len <= decoder.max_code_length; ++code_len)
+        {
+            if (decoder.lj_base[code_len] <= value)
+            {
+                decoder.table_code_len[i] = static_cast<uint8_t>(code_len);
+                const uint64_t id = decoder.lj_offset[code_len] + (value >> (64 - code_len));
+                if (id >= decoder.num_symbols)
+                    return false;
+                decoder.table_symbol[i] = static_cast<int>(decoder.id_to_symbol[id]);
+                break;
+            }
+        }
+    }
+
+    int min_idx = kFastHufTableBits;
+    while (min_idx > 0 && decoder.lj_base[min_idx] == 0xffffffffffffffffull)
+        --min_idx;
+    decoder.table_min = (min_idx < 0) ? 0xffffffffffffffffull : decoder.lj_base[min_idx];
+    decoder.table_bytes.assign(table, table + table_size);
+    return true;
+}
+
+exr_result_t CachedFastHufDecode(
+    const CachedFastHufDecoder& decoder,
+    const uint8_t* src,
+    uint64_t src_bits,
+    uint16_t* dst,
+    uint64_t dst_count,
+    uint32_t ac_base = 0,
+    uint32_t component_blocks = 0,
+    uint32_t* ac_offsets = nullptr,
+    uint32_t* ac_counts = nullptr,
+    bool* built_meta = nullptr)
+{
+    if (!src || !dst)
+        return EXR_ERR_INVALID_ARGUMENT;
+    if (src_bits <= 128)
+        return EXR_ERR_INVALID_ARGUMENT;
+    if (built_meta)
+        *built_meta = false;
+
+    uint64_t bits_left = src_bits - 128;
+    const uint8_t* cursor = src + 16;
+    uint64_t buffer = ReadBE64Safe(src);
+    uint64_t buffer_back = ReadBE64Safe(src + 8);
+    int buffer_bits = 64;
+    int buffer_back_bits = 64;
+    uint64_t dst_index = 0;
+    const bool build_meta = ac_offsets && ac_counts && component_blocks > 0;
+    uint32_t meta_block = 0;
+    uint32_t block_start = 0;
+    int dct_comp = 1;
+
+    auto observe_ac_value = [&](uint64_t index, uint16_t value) -> bool {
+        if (!build_meta || meta_block >= component_blocks)
+            return true;
+        if ((value & 0xff00u) == 0xff00u)
+        {
+            const int run = value & 0xffu;
+            dct_comp += (run == 0) ? 64 : run;
+        }
+        else
+        {
+            ++dct_comp;
+        }
+        if (dct_comp >= 64)
+        {
+            const uint32_t cursor_after = static_cast<uint32_t>(index + 1);
+            ac_offsets[meta_block] = ac_base + block_start;
+            ac_counts[meta_block] = cursor_after - block_start;
+            ++meta_block;
+            block_start = cursor_after;
+            dct_comp = 1;
+        }
+        return true;
+    };
+
+    while (dst_index < dst_count)
+    {
+        int symbol = 0;
+        int code_len = 0;
+        if (decoder.table_min <= buffer)
+        {
+            const int table_index = static_cast<int>(buffer >> kFastHufIndexShift);
+            code_len = decoder.table_code_len[table_index];
+            symbol = decoder.table_symbol[table_index];
+            if (code_len <= 0)
+                return EXR_ERR_CORRUPT_CHUNK;
+        }
+        else
+        {
+            if (buffer_bits < 64)
+            {
+                FastHufRefill(buffer, buffer_bits, buffer_back, buffer_back_bits, cursor, bits_left);
+                buffer_bits = 64;
+            }
+            code_len = kFastHufTableBits + 1;
+            while (decoder.lj_base[code_len] > buffer)
+                ++code_len;
+            if (code_len > decoder.max_code_length)
+                return EXR_ERR_CORRUPT_CHUNK;
+            const uint64_t id = decoder.lj_offset[code_len] + (buffer >> (64 - code_len));
+            if (id >= decoder.num_symbols)
+                return EXR_ERR_CORRUPT_CHUNK;
+            symbol = static_cast<int>(decoder.id_to_symbol[id]);
+        }
+
+        buffer <<= code_len;
+        buffer_bits -= code_len;
+
+        if (symbol == decoder.rle_symbol)
+        {
+            if (buffer_bits < 8)
+            {
+                FastHufRefill(buffer, buffer_bits, buffer_back, buffer_back_bits, cursor, bits_left);
+                buffer_bits = 64;
+            }
+            const uint32_t rle_count = static_cast<uint32_t>(buffer >> 56);
+            if (dst_index < 1 || rle_count == 0 || dst_index + rle_count > dst_count)
+                return EXR_ERR_CORRUPT_CHUNK;
+            const uint16_t repeated = dst[dst_index - 1];
+            for (uint32_t i = 0; i < rle_count; ++i)
+            {
+                const uint64_t out_index = dst_index + i;
+                dst[out_index] = repeated;
+                if (!observe_ac_value(out_index, repeated))
+                    return EXR_ERR_CORRUPT_CHUNK;
+            }
+            dst_index += rle_count;
+            buffer <<= 8;
+            buffer_bits -= 8;
+        }
+        else
+        {
+            const uint16_t value = static_cast<uint16_t>(symbol);
+            dst[dst_index] = value;
+            if (!observe_ac_value(dst_index, value))
+                return EXR_ERR_CORRUPT_CHUNK;
+            ++dst_index;
+        }
+
+        if (buffer_bits < kFastHufTableBits)
+        {
+            FastHufRefill(buffer, buffer_bits, buffer_back, buffer_back_bits, cursor, bits_left);
+            buffer_bits = 64;
+        }
+    }
+
+    if (build_meta && meta_block < component_blocks)
+        return EXR_ERR_CORRUPT_CHUNK;
+    if (built_meta)
+        *built_meta = build_meta;
+    return bits_left == 0 ? EXR_ERR_SUCCESS : EXR_ERR_CORRUPT_CHUNK;
+}
+
+std::shared_ptr<const CachedFastHufDecoder> GetCachedFastHufDecoder(
+    const uint8_t* table,
+    size_t table_size,
+    uint32_t im,
+    uint32_t iM)
+{
+    static std::mutex mutex;
+    static std::unordered_map<uint64_t, std::vector<std::shared_ptr<CachedFastHufDecoder>>> cache;
+    thread_local uint64_t last_hash = 0;
+    thread_local std::shared_ptr<const CachedFastHufDecoder> last_decoder;
+
+    const uint64_t hash = HashHufTable(im, iM, table, table_size);
+    if (last_decoder &&
+        last_hash == hash &&
+        last_decoder->im == im &&
+        last_decoder->iM == iM &&
+        last_decoder->table_bytes.size() == table_size &&
+        std::memcmp(last_decoder->table_bytes.data(), table, table_size) == 0)
+    {
+        return last_decoder;
+    }
+
+    {
+        std::scoped_lock lock(mutex);
+        auto found = cache.find(hash);
+        if (found != cache.end())
+        {
+            for (const auto& decoder : found->second)
+            {
+                if (decoder->im == im &&
+                    decoder->iM == iM &&
+                    decoder->table_bytes.size() == table_size &&
+                    std::memcmp(decoder->table_bytes.data(), table, table_size) == 0)
+                {
+                    last_hash = hash;
+                    last_decoder = decoder;
+                    return decoder;
+                }
+            }
+        }
+    }
+
+    auto decoder = std::make_shared<CachedFastHufDecoder>();
+    if (!BuildCachedFastHufDecoder(*decoder, table, table_size, im, iM))
+        return {};
+
+    std::scoped_lock lock(mutex);
+    cache[hash].push_back(decoder);
+    last_hash = hash;
+    last_decoder = decoder;
+    return decoder;
+}
+
+exr_result_t CachedFastHufDecompress(
+    const uint8_t* compressed,
+    uint64_t compressed_size,
+    uint16_t* out,
+    uint64_t output_count,
+    uint32_t ac_base = 0,
+    uint32_t component_blocks = 0,
+    uint32_t* ac_offsets = nullptr,
+    uint32_t* ac_counts = nullptr,
+    bool* built_meta = nullptr)
+{
+    if (built_meta)
+        *built_meta = false;
+    if (!compressed || !out)
+        return EXR_ERR_INVALID_ARGUMENT;
+    if (compressed_size < 20)
+        return output_count == 0 ? EXR_ERR_SUCCESS : EXR_ERR_INVALID_ARGUMENT;
+
+    const uint32_t im = ReadLE32(compressed);
+    const uint32_t iM = ReadLE32(compressed + 4);
+    const uint32_t table_size = ReadLE32(compressed + 8);
+    const uint32_t bit_count = ReadLE32(compressed + 12);
+    if (im > iM || iM > 65536 || bit_count <= 128)
+        return EXR_ERR_INVALID_ARGUMENT;
+
+    const uint64_t data_offset = 20ull + static_cast<uint64_t>(table_size);
+    const uint64_t data_bytes = (static_cast<uint64_t>(bit_count) + 7ull) / 8ull;
+    if (data_offset > compressed_size || data_offset + data_bytes > compressed_size)
+        return EXR_ERR_OUT_OF_MEMORY;
+
+    const uint8_t* table = compressed + 20;
+    const uint8_t* data = compressed + data_offset;
+    std::shared_ptr<const CachedFastHufDecoder> decoder = GetCachedFastHufDecoder(table, table_size, im, iM);
+    if (!decoder)
+        return EXR_ERR_INVALID_ARGUMENT;
+    return CachedFastHufDecode(
+        *decoder,
+        data,
+        bit_count,
+        out,
+        output_count,
+        ac_base,
+        component_blocks,
+        ac_offsets,
+        ac_counts,
+        built_meta);
 }
 
 bool DecompressAc(
@@ -559,21 +1072,45 @@ bool DecompressAcTo(
     size_t compressed_size,
     uint64_t output_count,
     uint16_t* out,
+    uint32_t ac_base,
+    uint32_t component_blocks,
+    uint32_t* ac_offsets,
+    uint32_t* ac_counts,
+    bool& built_meta,
     std::vector<uint8_t>& spare,
     std::wstring& error)
 {
+    built_meta = false;
     const uint64_t spare_bytes = internal_exr_huf_decompress_spare_bytes();
     if (spare.size() != spare_bytes)
         spare.resize(static_cast<size_t>(spare_bytes));
 
-    const exr_result_t rv = internal_huf_decompress(
-        nullptr,
-        compressed,
-        static_cast<uint64_t>(compressed_size),
-        out,
-        output_count,
-        spare.data(),
-        spare_bytes);
+    exr_result_t rv = EXR_ERR_INVALID_ARGUMENT;
+    if (UseCachedHuf())
+    {
+        rv = CachedFastHufDecompress(
+            compressed,
+            static_cast<uint64_t>(compressed_size),
+            out,
+            output_count,
+            ac_base,
+            component_blocks,
+            ac_offsets,
+            ac_counts,
+            &built_meta);
+    }
+    if (rv != EXR_ERR_SUCCESS)
+    {
+        built_meta = false;
+        rv = internal_huf_decompress(
+            nullptr,
+            compressed,
+            static_cast<uint64_t>(compressed_size),
+            out,
+            output_count,
+            spare.data(),
+            spare_bytes);
+    }
     if (rv != EXR_ERR_SUCCESS)
     {
         error = L"internal_huf_decompress failed: " + Widen(exr_get_default_error_message(rv));
@@ -717,6 +1254,16 @@ bool UseGpuAcMeta()
     return GetEnvInt("EXR_PLAYER_CUDA_DWAB_GPU_AC_META", 0) != 0;
 }
 
+bool UseCachedHuf()
+{
+    return GetEnvInt("EXR_PLAYER_CACHED_HUF", 1) != 0;
+}
+
+bool UseFusedHufMeta()
+{
+    return GetEnvInt("EXR_PLAYER_FUSED_HUF_META", 0) != 0;
+}
+
 bool DecodeChunkPayload(ChunkDecodeWork& work)
 {
     const bool gpu_ac_meta = UseGpuAcMeta();
@@ -739,11 +1286,18 @@ bool DecodeChunkPayload(ChunkDecodeWork& work)
 
     auto mark = Clock::now();
     std::wstring error;
+    bool ac_meta_built = false;
+    const bool fused_huf_meta = !gpu_ac_meta && UseFusedHufMeta();
     if (!DecompressAcTo(
             work.sections.ac,
             static_cast<size_t>(work.sections.counters[AC_COMPRESSED_SIZE]),
             work.ac_value_count,
             work.ac_dst,
+            work.ac_base,
+            work.component_blocks,
+            fused_huf_meta ? work.ac_offsets_dst : nullptr,
+            fused_huf_meta ? work.ac_counts_dst : nullptr,
+            ac_meta_built,
             huf_spare,
             error))
     {
@@ -777,6 +1331,11 @@ bool DecodeChunkPayload(ChunkDecodeWork& work)
     }
 
     if (gpu_ac_meta)
+    {
+        work.meta_ms = 0.0;
+        return true;
+    }
+    if (ac_meta_built)
     {
         work.meta_ms = 0.0;
         return true;

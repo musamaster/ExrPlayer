@@ -61,6 +61,7 @@ struct State
     int prepare_slots = kDefaultPrepareSlots;
     int prepare_workers = kDefaultPrepareWorkers;
     int prepare_ahead_frames = kDefaultPrepareAheadFrames;
+    int chunk_threads = 1;
     DWORD parent_pid = 0;
     HANDLE parent_process = nullptr;
     D3D12SharedTextureRing::OutputFormat output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
@@ -404,6 +405,9 @@ void TraceUploadRow(
         << frame.prepare_ms << ','
         << frame.read_ms << ','
         << frame.cpu_decode_ms << ','
+        << frame.ac_huffman_ms << ','
+        << frame.dc_decode_ms << ','
+        << frame.ac_meta_ms << ','
         << queue_wait_ms << ','
         << reconstruct_ms << ','
         << cuda_copy_ms << ','
@@ -466,7 +470,7 @@ void PrepareWorker()
         }
 
         std::wstring error;
-        const bool ok = PrepareDwabFrameCudaInput(g.probe.files[static_cast<size_t>(frame_index)], 1, *frame, error);
+        const bool ok = PrepareDwabFrameCudaInput(g.probe.files[static_cast<size_t>(frame_index)], g.chunk_threads, *frame, error);
         {
             std::scoped_lock lock(g.mutex);
             if (ok)
@@ -679,6 +683,10 @@ int wmain(int argc, wchar_t** argv)
         {
             g.active_window_slots = std::clamp(_wtoi(argv[++i]), 1, kRingSlots - 4);
         }
+        else if (arg == L"--chunk-threads" && (i + 1) < argc)
+        {
+            g.chunk_threads = std::clamp(_wtoi(argv[++i]), 1, 64);
+        }
         else if (arg == L"--trace-log" && (i + 1) < argc)
         {
             g.trace_log_path = argv[++i];
@@ -699,6 +707,7 @@ int wmain(int argc, wchar_t** argv)
                << L" format=" << OutputFormatName()
                << L" bc6mode=" << Bc6QualityName()
                << L" prepareWorkers=" << g.prepare_workers
+               << L" chunkThreads=" << g.chunk_threads
                << L" prepareSlots=" << g.prepare_slots
                << L" prepareAhead=" << g.prepare_ahead_frames
                << L" activeWindow=" << g.active_window_slots
@@ -762,7 +771,7 @@ int wmain(int argc, wchar_t** argv)
         g.trace_log.open(g.trace_log_path, std::ios::binary);
         if (g.trace_log)
         {
-            g.trace_log << "event,frame,slot,prepareTotalMs,fileReadMs,cpuDwabDecodeMs,queueWaitMs,cudaReconstructMs,cudaToD3DCopyMs,bc6CompressUploadMs,uploadTotalMs,publishMs,prepareToResidentMs,uploads,prepares,resident,activeWindow,requestedFrame\n";
+            g.trace_log << "event,frame,slot,prepareTotalMs,fileReadMs,cpuDwabDecodeMs,acHuffmanMs,dcDecodeMs,acMetaScanMs,queueWaitMs,cudaReconstructMs,cudaToD3DCopyMs,bc6CompressUploadMs,uploadTotalMs,publishMs,prepareToResidentMs,uploads,prepares,resident,activeWindow,requestedFrame\n";
         }
         else
         {

@@ -26,6 +26,9 @@ struct CudaDwabPreparedFrame
     double prepare_ms = 0.0;
     double read_ms = 0.0;
     double cpu_decode_ms = 0.0;
+    double ac_huffman_ms = 0.0;
+    double dc_decode_ms = 0.0;
+    double ac_meta_ms = 0.0;
     void* pinned_dc = nullptr;
     void* pinned_ac = nullptr;
     size_t pinned_dc_capacity = 0;
@@ -37,6 +40,7 @@ struct CudaDwabPreparedFrame
     std::vector<uint32_t> ac_offsets;
     std::vector<uint32_t> ac_counts;
     std::vector<uint32_t> chunk_dc_bases;
+    std::vector<uint32_t> chunk_ac_bases;
     std::vector<uint32_t> chunk_ac_meta_bases;
     std::vector<uint32_t> chunk_plane_blocks;
 

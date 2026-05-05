@@ -43,6 +43,11 @@ struct Options
     bool software_pace = false;
     bool wait_frame_latency = true;
     std::filesystem::path sidecar_trace_log_path;
+    int prepare_workers = 1;
+    int prepare_slots = 128;
+    int prepare_ahead = 640;
+    int active_window = 384;
+    int chunk_threads = 64;
 };
 
 struct SharedView
@@ -184,6 +189,26 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.sidecar_trace_log_path = argv[++i];
         }
+        else if (arg == L"--prepare-workers" && i + 1 < argc)
+        {
+            options.prepare_workers = std::clamp(_wtoi(argv[++i]), 1, 96);
+        }
+        else if (arg == L"--prepare-slots" && i + 1 < argc)
+        {
+            options.prepare_slots = std::clamp(_wtoi(argv[++i]), 8, 512);
+        }
+        else if (arg == L"--prepare-ahead" && i + 1 < argc)
+        {
+            options.prepare_ahead = std::clamp(_wtoi(argv[++i]), 1, 4096);
+        }
+        else if (arg == L"--active-window" && i + 1 < argc)
+        {
+            options.active_window = std::clamp(_wtoi(argv[++i]), 1, 4092);
+        }
+        else if (arg == L"--chunk-threads" && i + 1 < argc)
+        {
+            options.chunk_threads = std::clamp(_wtoi(argv[++i]), 1, 64);
+        }
         else if (arg == L"--run-frames" && i + 1 < argc)
         {
             options.run_frames = std::max<int>(1, _wtoi(argv[++i]));
@@ -215,7 +240,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--present-log path] [--sidecar-trace-log path] [--run-frames N] [--warmup-ms N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -240,7 +265,11 @@ bool LaunchSidecar(const Options& options, ProcessHandle& out_process, std::wstr
     const std::filesystem::path sidecar = ExeDirectory() / L"dwab_d3d12_streamer.exe";
     std::wstring command = Quote(sidecar.wstring()) + L" " + Quote(options.folder.wstring()) +
         L" --serve --format " + Quote(options.texture_format) +
-        L" --prepare-workers 24 --prepare-slots 128 --prepare-ahead 640 --active-window 384";
+        L" --prepare-workers " + std::to_wstring(options.prepare_workers) +
+        L" --prepare-slots " + std::to_wstring(options.prepare_slots) +
+        L" --prepare-ahead " + std::to_wstring(options.prepare_ahead) +
+        L" --active-window " + std::to_wstring(options.active_window) +
+        L" --chunk-threads " + std::to_wstring(options.chunk_threads);
     if (options.texture_format == L"bc6u")
         command += (std::clamp(options.bc6_quality, 0, 1) == 0) ? L" --bc6u-fast" : L" --bc6u-normal";
     if (!options.sidecar_trace_log_path.empty())

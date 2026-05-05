@@ -19,12 +19,15 @@ extern "C" {
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <utility>
@@ -100,6 +103,7 @@ struct ThreadCudaState
     DeviceBuffer ac_offsets;
     DeviceBuffer ac_counts;
     DeviceBuffer chunk_dc_bases;
+    DeviceBuffer chunk_ac_bases;
     DeviceBuffer chunk_ac_meta_bases;
     DeviceBuffer chunk_plane_blocks;
     DeviceBuffer output;
@@ -155,7 +159,144 @@ struct ChunkDecodeWork
     double meta_ms = 0.0;
 };
 
+struct LibdeflateDecompressor
+{
+    libdeflate_decompressor* ptr = nullptr;
+
+    LibdeflateDecompressor()
+    {
+        ptr = libdeflate_alloc_decompressor();
+    }
+
+    ~LibdeflateDecompressor()
+    {
+        if (ptr)
+            libdeflate_free_decompressor(ptr);
+    }
+
+    LibdeflateDecompressor(const LibdeflateDecompressor&) = delete;
+    LibdeflateDecompressor& operator=(const LibdeflateDecompressor&) = delete;
+};
+
 using Clock = std::chrono::high_resolution_clock;
+
+bool DecodeChunkPayload(ChunkDecodeWork& work);
+
+class ChunkThreadPool
+{
+public:
+    static ChunkThreadPool& Instance()
+    {
+        static ChunkThreadPool pool;
+        return pool;
+    }
+
+    void Run(std::vector<ChunkDecodeWork>& chunk_work, int requested_threads)
+    {
+        const int total = static_cast<int>(chunk_work.size());
+        if (total <= 0)
+            return;
+
+        EnsureThreads(std::min(total, std::max(1, requested_threads)));
+        if (workers_.empty())
+        {
+            for (ChunkDecodeWork& work : chunk_work)
+                DecodeChunkPayload(work);
+            return;
+        }
+
+        Batch batch;
+        batch.work = &chunk_work;
+        batch.remaining.store(total, std::memory_order_relaxed);
+
+        {
+            std::scoped_lock lock(mutex_);
+            for (int i = 0; i < total; ++i)
+                tasks_.push_back(Task { &batch, i });
+        }
+        cv_.notify_all();
+
+        std::unique_lock lock(batch.mutex);
+        batch.cv.wait(lock, [&batch] {
+            return batch.remaining.load(std::memory_order_acquire) == 0;
+        });
+    }
+
+    ~ChunkThreadPool()
+    {
+        {
+            std::scoped_lock lock(mutex_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (std::thread& worker : workers_)
+        {
+            if (worker.joinable())
+                worker.join();
+        }
+    }
+
+private:
+    struct Batch
+    {
+        std::vector<ChunkDecodeWork>* work = nullptr;
+        std::atomic<int> remaining { 0 };
+        std::mutex mutex;
+        std::condition_variable cv;
+    };
+
+    struct Task
+    {
+        Batch* batch = nullptr;
+        int index = 0;
+    };
+
+    ChunkThreadPool() = default;
+    ChunkThreadPool(const ChunkThreadPool&) = delete;
+    ChunkThreadPool& operator=(const ChunkThreadPool&) = delete;
+
+    void EnsureThreads(int requested_threads)
+    {
+        std::scoped_lock lock(mutex_);
+        while (!stop_ && static_cast<int>(workers_.size()) < requested_threads)
+        {
+            workers_.emplace_back([this] {
+                WorkerMain();
+            });
+        }
+    }
+
+    void WorkerMain()
+    {
+        for (;;)
+        {
+            Task task;
+            {
+                std::unique_lock lock(mutex_);
+                cv_.wait(lock, [this] {
+                    return stop_ || !tasks_.empty();
+                });
+                if (stop_ && tasks_.empty())
+                    return;
+                task = tasks_.front();
+                tasks_.pop_front();
+            }
+
+            DecodeChunkPayload((*task.batch->work)[static_cast<size_t>(task.index)]);
+            if (task.batch->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            {
+                std::scoped_lock batch_lock(task.batch->mutex);
+                task.batch->cv.notify_one();
+            }
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<Task> tasks_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+};
 
 double MsSince(Clock::time_point started)
 {
@@ -571,19 +712,25 @@ int GetEnvInt(const char* name, int fallback)
     return static_cast<int>(std::max<long>(0, parsed));
 }
 
+bool UseGpuAcMeta()
+{
+    return GetEnvInt("EXR_PLAYER_CUDA_DWAB_GPU_AC_META", 0) != 0;
+}
+
 bool DecodeChunkPayload(ChunkDecodeWork& work)
 {
-    if (!work.ac_dst || !work.dc_dst || !work.ac_offsets_dst || !work.ac_counts_dst)
+    const bool gpu_ac_meta = UseGpuAcMeta();
+    if (!work.ac_dst || !work.dc_dst || (!gpu_ac_meta && (!work.ac_offsets_dst || !work.ac_counts_dst)))
     {
         work.ok = false;
         work.error = L"DWAB chunk decode destination was not initialized.";
         return false;
     }
 
-    std::vector<uint8_t> huf_spare;
-    std::vector<uint8_t> dc_scratch;
-    libdeflate_decompressor* dc_decompressor = libdeflate_alloc_decompressor();
-    if (!dc_decompressor)
+    thread_local std::vector<uint8_t> huf_spare;
+    thread_local std::vector<uint8_t> dc_scratch;
+    thread_local LibdeflateDecompressor dc_decompressor;
+    if (!dc_decompressor.ptr)
     {
         work.ok = false;
         work.error = L"Failed to allocate libdeflate decompressor.";
@@ -600,7 +747,6 @@ bool DecodeChunkPayload(ChunkDecodeWork& work)
             huf_spare,
             error))
     {
-        libdeflate_free_decompressor(dc_decompressor);
         work.ok = false;
         work.error = error;
         return false;
@@ -612,17 +758,15 @@ bool DecodeChunkPayload(ChunkDecodeWork& work)
             work.sections.dc,
             static_cast<size_t>(work.sections.counters[DC_COMPRESSED_SIZE]),
             work.dc_value_count,
-            dc_decompressor,
+            dc_decompressor.ptr,
             work.dc_dst,
             dc_scratch,
             error))
     {
-        libdeflate_free_decompressor(dc_decompressor);
         work.ok = false;
         work.error = error;
         return false;
     }
-    libdeflate_free_decompressor(dc_decompressor);
     work.dc_ms = MsSince(mark);
 
     if (work.dc_value_count < work.component_blocks)
@@ -630,6 +774,12 @@ bool DecodeChunkPayload(ChunkDecodeWork& work)
         work.ok = false;
         work.error = L"Unexpected DWAB DC count.";
         return false;
+    }
+
+    if (gpu_ac_meta)
+    {
+        work.meta_ms = 0.0;
+        return true;
     }
 
     mark = Clock::now();
@@ -658,24 +808,7 @@ void DecodeChunks(std::vector<ChunkDecodeWork>& chunk_work, int thread_count)
         return;
     }
 
-    std::atomic<int> next_chunk { 0 };
-    std::vector<std::thread> workers;
-    workers.reserve(static_cast<size_t>(thread_count));
-    for (int worker = 0; worker < thread_count; ++worker)
-    {
-        workers.emplace_back([&] {
-            for (;;)
-            {
-                const int index = next_chunk.fetch_add(1, std::memory_order_relaxed);
-                if (index >= static_cast<int>(chunk_work.size()))
-                    break;
-                DecodeChunkPayload(chunk_work[static_cast<size_t>(index)]);
-            }
-        });
-    }
-
-    for (auto& worker : workers)
-        worker.join();
+    ChunkThreadPool::Instance().Run(chunk_work, thread_count);
 }
 
 float HostHalfToFloat(uint16_t bits)
@@ -1073,6 +1206,46 @@ __global__ void DwaCompactReconstructKernel(
             float_to_half_bits(1.0f));
 }
 
+__global__ void DwaBuildAcMetaKernel(
+    uint32_t chunk_count,
+    const uint16_t* ac_values,
+    const uint32_t* chunk_ac_bases,
+    const uint32_t* chunk_ac_meta_bases,
+    const uint32_t* chunk_plane_blocks,
+    uint32_t* ac_offsets,
+    uint32_t* ac_counts)
+{
+    const uint32_t chunk_index = blockIdx.x;
+    if (chunk_index >= chunk_count || threadIdx.x != 0)
+        return;
+
+    const uint32_t ac_base = chunk_ac_bases[chunk_index];
+    const uint32_t meta_base = chunk_ac_meta_bases[chunk_index];
+    const uint32_t component_blocks = chunk_plane_blocks[chunk_index] * 3u;
+    uint32_t cursor = 0;
+
+    for (uint32_t block = 0; block < component_blocks; ++block)
+    {
+        const uint32_t start = cursor;
+        int dct_comp = 1;
+        while (dct_comp < 64)
+        {
+            const uint16_t value = ac_values[ac_base + cursor++];
+            if ((value & 0xff00u) == 0xff00u)
+            {
+                const int run = value & 0xffu;
+                dct_comp += (run == 0) ? 64 : run;
+            }
+            else
+            {
+                ++dct_comp;
+            }
+        }
+        ac_offsets[meta_base + block] = ac_base + start;
+        ac_counts[meta_base + block] = cursor - start;
+    }
+}
+
 }
 
 CudaDwabPreparedFrame::~CudaDwabPreparedFrame()
@@ -1102,6 +1275,9 @@ CudaDwabPreparedFrame& CudaDwabPreparedFrame::operator=(CudaDwabPreparedFrame&& 
     prepare_ms = other.prepare_ms;
     read_ms = other.read_ms;
     cpu_decode_ms = other.cpu_decode_ms;
+    ac_huffman_ms = other.ac_huffman_ms;
+    dc_decode_ms = other.dc_decode_ms;
+    ac_meta_ms = other.ac_meta_ms;
     pinned_dc = other.pinned_dc;
     pinned_ac = other.pinned_ac;
     pinned_dc_capacity = other.pinned_dc_capacity;
@@ -1113,6 +1289,7 @@ CudaDwabPreparedFrame& CudaDwabPreparedFrame::operator=(CudaDwabPreparedFrame&& 
     ac_offsets = std::move(other.ac_offsets);
     ac_counts = std::move(other.ac_counts);
     chunk_dc_bases = std::move(other.chunk_dc_bases);
+    chunk_ac_bases = std::move(other.chunk_ac_bases);
     chunk_ac_meta_bases = std::move(other.chunk_ac_meta_bases);
     chunk_plane_blocks = std::move(other.chunk_plane_blocks);
 
@@ -1124,6 +1301,12 @@ CudaDwabPreparedFrame& CudaDwabPreparedFrame::operator=(CudaDwabPreparedFrame&& 
     other.pinned_ac_capacity = 0;
     other.dc_count = 0;
     other.ac_count = 0;
+    other.prepare_ms = 0.0;
+    other.read_ms = 0.0;
+    other.cpu_decode_ms = 0.0;
+    other.ac_huffman_ms = 0.0;
+    other.dc_decode_ms = 0.0;
+    other.ac_meta_ms = 0.0;
     return *this;
 }
 
@@ -1142,6 +1325,9 @@ bool PrepareDwabFrameCudaInput(
     out_frame.prepare_ms = 0.0;
     out_frame.read_ms = 0.0;
     out_frame.cpu_decode_ms = 0.0;
+    out_frame.ac_huffman_ms = 0.0;
+    out_frame.dc_decode_ms = 0.0;
+    out_frame.ac_meta_ms = 0.0;
     out_frame.dc_count = 0;
     out_frame.ac_count = 0;
     out_frame.dc.clear();
@@ -1149,6 +1335,7 @@ bool PrepareDwabFrameCudaInput(
     out_frame.ac_offsets.clear();
     out_frame.ac_counts.clear();
     out_frame.chunk_dc_bases.clear();
+    out_frame.chunk_ac_bases.clear();
     out_frame.chunk_ac_meta_bases.clear();
     out_frame.chunk_plane_blocks.clear();
     const auto started = Clock::now();
@@ -1235,6 +1422,7 @@ bool PrepareDwabFrameCudaInput(
     size_t total_dc_values = 0;
     size_t total_meta_values = 0;
     out_frame.chunk_dc_bases.reserve(static_cast<size_t>(chunk_count));
+    out_frame.chunk_ac_bases.reserve(static_cast<size_t>(chunk_count));
     out_frame.chunk_ac_meta_bases.reserve(static_cast<size_t>(chunk_count));
     out_frame.chunk_plane_blocks.reserve(static_cast<size_t>(chunk_count));
 
@@ -1257,6 +1445,7 @@ bool PrepareDwabFrameCudaInput(
         work.ac_base = static_cast<uint32_t>(total_ac_values);
         work.meta_base = static_cast<uint32_t>(total_meta_values);
         out_frame.chunk_dc_bases.push_back(work.dc_base);
+        out_frame.chunk_ac_bases.push_back(work.ac_base);
         out_frame.chunk_ac_meta_bases.push_back(work.meta_base);
         out_frame.chunk_plane_blocks.push_back(work.plane_blocks);
         total_ac_values += static_cast<size_t>(work.ac_value_count);
@@ -1328,6 +1517,9 @@ bool PrepareDwabFrameCudaInput(
             error = work.error;
             return false;
         }
+        out_frame.ac_huffman_ms += work.ac_ms;
+        out_frame.dc_decode_ms += work.dc_ms;
+        out_frame.ac_meta_ms += work.meta_ms;
     }
 
     out_frame.prepare_ms = MsSince(started);
@@ -1366,6 +1558,7 @@ bool ReconstructPreparedDwabFrameCuda(
     const size_t offsets_bytes = prepared.ac_offsets.size() * sizeof(uint32_t);
     const size_t counts_bytes = prepared.ac_counts.size() * sizeof(uint32_t);
     const size_t chunk_bases_bytes = prepared.chunk_dc_bases.size() * sizeof(uint32_t);
+    const size_t chunk_ac_bases_bytes = prepared.chunk_ac_bases.size() * sizeof(uint32_t);
     const size_t chunk_plane_blocks_bytes = prepared.chunk_plane_blocks.size() * sizeof(uint32_t);
     const size_t output_bytes = pixel_count * sizeof(ushort4);
 
@@ -1374,19 +1567,39 @@ bool ReconstructPreparedDwabFrameCuda(
         !EnsureDeviceBuffer(cuda_state.ac_offsets, offsets_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.ac_counts, counts_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_dc_bases, chunk_bases_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.chunk_ac_bases, chunk_ac_bases_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_ac_meta_bases, chunk_bases_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_plane_blocks, chunk_plane_blocks_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.output, output_bytes, error))
     {
         return false;
     }
+    const bool gpu_ac_meta = UseGpuAcMeta();
     if (!CheckCuda(cudaMemcpyAsync(cuda_state.dc.ptr, prepared.DcData(), dc_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared dc") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.ac.ptr, prepared.AcData(), ac_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac") ||
-        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_offsets.ptr, prepared.ac_offsets.data(), offsets_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared offsets") ||
-        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_counts.ptr, prepared.ac_counts.data(), counts_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared counts") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_dc_bases.ptr, prepared.chunk_dc_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared dc bases") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_ac_bases.ptr, prepared.chunk_ac_bases.data(), chunk_ac_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac value bases") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_ac_meta_bases.ptr, prepared.chunk_ac_meta_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac bases") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_plane_blocks.ptr, prepared.chunk_plane_blocks.data(), chunk_plane_blocks_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared plane blocks"))
+    {
+        return false;
+    }
+
+    if (gpu_ac_meta)
+    {
+        DwaBuildAcMetaKernel<<<static_cast<unsigned int>(prepared.chunk_dc_bases.size()), 1, 0, cuda_state.stream>>>(
+            static_cast<uint32_t>(prepared.chunk_dc_bases.size()),
+            static_cast<const uint16_t*>(cuda_state.ac.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_ac_bases.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_ac_meta_bases.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_plane_blocks.ptr),
+            static_cast<uint32_t*>(cuda_state.ac_offsets.ptr),
+            static_cast<uint32_t*>(cuda_state.ac_counts.ptr));
+        if (!CheckCuda(cudaGetLastError(), error, L"DwaBuildAcMetaKernel prepared"))
+            return false;
+    }
+    else if (!CheckCuda(cudaMemcpyAsync(cuda_state.ac_offsets.ptr, prepared.ac_offsets.data(), offsets_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared offsets") ||
+             !CheckCuda(cudaMemcpyAsync(cuda_state.ac_counts.ptr, prepared.ac_counts.data(), counts_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared counts"))
     {
         return false;
     }
@@ -1472,6 +1685,7 @@ bool ReconstructPreparedDwabFrameCudaInto(
     const size_t offsets_bytes = prepared.ac_offsets.size() * sizeof(uint32_t);
     const size_t counts_bytes = prepared.ac_counts.size() * sizeof(uint32_t);
     const size_t chunk_bases_bytes = prepared.chunk_dc_bases.size() * sizeof(uint32_t);
+    const size_t chunk_ac_bases_bytes = prepared.chunk_ac_bases.size() * sizeof(uint32_t);
     const size_t chunk_plane_blocks_bytes = prepared.chunk_plane_blocks.size() * sizeof(uint32_t);
     const size_t output_bytes = pixel_count * sizeof(ushort4);
 
@@ -1480,6 +1694,7 @@ bool ReconstructPreparedDwabFrameCudaInto(
         !EnsureDeviceBuffer(cuda_state.ac_offsets, offsets_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.ac_counts, counts_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_dc_bases, chunk_bases_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.chunk_ac_bases, chunk_ac_bases_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_ac_meta_bases, chunk_bases_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_plane_blocks, chunk_plane_blocks_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.output, output_bytes, error))
@@ -1487,13 +1702,32 @@ bool ReconstructPreparedDwabFrameCudaInto(
         return false;
     }
 
+    const bool gpu_ac_meta = UseGpuAcMeta();
     if (!CheckCuda(cudaMemcpyAsync(cuda_state.dc.ptr, prepared.DcData(), dc_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared dc") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.ac.ptr, prepared.AcData(), ac_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac") ||
-        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_offsets.ptr, prepared.ac_offsets.data(), offsets_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared offsets") ||
-        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_counts.ptr, prepared.ac_counts.data(), counts_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared counts") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_dc_bases.ptr, prepared.chunk_dc_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared dc bases") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_ac_bases.ptr, prepared.chunk_ac_bases.data(), chunk_ac_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac value bases") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_ac_meta_bases.ptr, prepared.chunk_ac_meta_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac bases") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_plane_blocks.ptr, prepared.chunk_plane_blocks.data(), chunk_plane_blocks_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared plane blocks"))
+    {
+        return false;
+    }
+
+    if (gpu_ac_meta)
+    {
+        DwaBuildAcMetaKernel<<<static_cast<unsigned int>(prepared.chunk_dc_bases.size()), 1, 0, cuda_state.stream>>>(
+            static_cast<uint32_t>(prepared.chunk_dc_bases.size()),
+            static_cast<const uint16_t*>(cuda_state.ac.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_ac_bases.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_ac_meta_bases.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_plane_blocks.ptr),
+            static_cast<uint32_t*>(cuda_state.ac_offsets.ptr),
+            static_cast<uint32_t*>(cuda_state.ac_counts.ptr));
+        if (!CheckCuda(cudaGetLastError(), error, L"DwaBuildAcMetaKernel prepared into"))
+            return false;
+    }
+    else if (!CheckCuda(cudaMemcpyAsync(cuda_state.ac_offsets.ptr, prepared.ac_offsets.data(), offsets_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared offsets") ||
+             !CheckCuda(cudaMemcpyAsync(cuda_state.ac_counts.ptr, prepared.ac_counts.data(), counts_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared counts"))
     {
         return false;
     }
@@ -1560,6 +1794,7 @@ bool ReconstructPreparedDwabFrameCudaDevice(
     const size_t offsets_bytes = prepared.ac_offsets.size() * sizeof(uint32_t);
     const size_t counts_bytes = prepared.ac_counts.size() * sizeof(uint32_t);
     const size_t chunk_bases_bytes = prepared.chunk_dc_bases.size() * sizeof(uint32_t);
+    const size_t chunk_ac_bases_bytes = prepared.chunk_ac_bases.size() * sizeof(uint32_t);
     const size_t chunk_plane_blocks_bytes = prepared.chunk_plane_blocks.size() * sizeof(uint32_t);
     const size_t output_bytes = pixel_count * sizeof(ushort4);
 
@@ -1568,6 +1803,7 @@ bool ReconstructPreparedDwabFrameCudaDevice(
         !EnsureDeviceBuffer(cuda_state.ac_offsets, offsets_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.ac_counts, counts_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_dc_bases, chunk_bases_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.chunk_ac_bases, chunk_ac_bases_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_ac_meta_bases, chunk_bases_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_plane_blocks, chunk_plane_blocks_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.output, output_bytes, error))
@@ -1575,13 +1811,32 @@ bool ReconstructPreparedDwabFrameCudaDevice(
         return false;
     }
 
+    const bool gpu_ac_meta = UseGpuAcMeta();
     if (!CheckCuda(cudaMemcpyAsync(cuda_state.dc.ptr, prepared.DcData(), dc_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared dc") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.ac.ptr, prepared.AcData(), ac_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac") ||
-        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_offsets.ptr, prepared.ac_offsets.data(), offsets_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared offsets") ||
-        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_counts.ptr, prepared.ac_counts.data(), counts_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared counts") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_dc_bases.ptr, prepared.chunk_dc_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared dc bases") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_ac_bases.ptr, prepared.chunk_ac_bases.data(), chunk_ac_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac value bases") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_ac_meta_bases.ptr, prepared.chunk_ac_meta_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared ac bases") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_plane_blocks.ptr, prepared.chunk_plane_blocks.data(), chunk_plane_blocks_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared plane blocks"))
+    {
+        return false;
+    }
+
+    if (gpu_ac_meta)
+    {
+        DwaBuildAcMetaKernel<<<static_cast<unsigned int>(prepared.chunk_dc_bases.size()), 1, 0, cuda_state.stream>>>(
+            static_cast<uint32_t>(prepared.chunk_dc_bases.size()),
+            static_cast<const uint16_t*>(cuda_state.ac.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_ac_bases.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_ac_meta_bases.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_plane_blocks.ptr),
+            static_cast<uint32_t*>(cuda_state.ac_offsets.ptr),
+            static_cast<uint32_t*>(cuda_state.ac_counts.ptr));
+        if (!CheckCuda(cudaGetLastError(), error, L"DwaBuildAcMetaKernel prepared texture"))
+            return false;
+    }
+    else if (!CheckCuda(cudaMemcpyAsync(cuda_state.ac_offsets.ptr, prepared.ac_offsets.data(), offsets_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared offsets") ||
+             !CheckCuda(cudaMemcpyAsync(cuda_state.ac_counts.ptr, prepared.ac_counts.data(), counts_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync prepared counts"))
     {
         return false;
     }
@@ -1703,6 +1958,7 @@ bool LoadDwabFrameCuda(
     std::vector<uint32_t> ac_offsets;
     std::vector<uint32_t> ac_counts;
     std::vector<uint32_t> chunk_dc_bases;
+    std::vector<uint32_t> chunk_ac_bases;
     std::vector<uint32_t> chunk_ac_meta_bases;
     std::vector<uint32_t> chunk_plane_blocks;
     std::vector<uint8_t> packed;
@@ -1715,6 +1971,7 @@ bool LoadDwabFrameCuda(
     ac_offsets.reserve(total_component_blocks);
     ac_counts.reserve(total_component_blocks);
     chunk_dc_bases.reserve(static_cast<size_t>(chunk_count));
+    chunk_ac_bases.reserve(static_cast<size_t>(chunk_count));
     chunk_ac_meta_bases.reserve(static_cast<size_t>(chunk_count));
     chunk_plane_blocks.reserve(static_cast<size_t>(chunk_count));
 
@@ -1775,6 +2032,7 @@ bool LoadDwabFrameCuda(
         work.ac_base = static_cast<uint32_t>(total_ac_values);
         work.meta_base = static_cast<uint32_t>(total_meta_values);
         chunk_dc_bases.push_back(work.dc_base);
+        chunk_ac_bases.push_back(work.ac_base);
         chunk_ac_meta_bases.push_back(work.meta_base);
         chunk_plane_blocks.push_back(work.plane_blocks);
         total_ac_values += static_cast<size_t>(work.ac_value_count);
@@ -1792,6 +2050,7 @@ bool LoadDwabFrameCuda(
     const size_t offsets_bytes = total_meta_values * sizeof(uint32_t);
     const size_t counts_bytes = total_meta_values * sizeof(uint32_t);
     const size_t chunk_bases_bytes = chunk_dc_bases.size() * sizeof(uint32_t);
+    const size_t chunk_ac_bases_bytes = chunk_ac_bases.size() * sizeof(uint32_t);
     const size_t chunk_plane_blocks_bytes = chunk_plane_blocks.size() * sizeof(uint32_t);
     const size_t output_bytes = pixel_count * sizeof(ushort4);
 
@@ -1846,6 +2105,7 @@ bool LoadDwabFrameCuda(
         !EnsureDeviceBuffer(cuda_state.ac_offsets, offsets_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.ac_counts, counts_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_dc_bases, chunk_bases_bytes, error) ||
+        !EnsureDeviceBuffer(cuda_state.chunk_ac_bases, chunk_ac_bases_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_ac_meta_bases, chunk_bases_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.chunk_plane_blocks, chunk_plane_blocks_bytes, error) ||
         !EnsureDeviceBuffer(cuda_state.output, output_bytes, error))
@@ -1854,13 +2114,31 @@ bool LoadDwabFrameCuda(
     }
 
     mark = Clock::now();
+    const bool gpu_ac_meta = UseGpuAcMeta();
     if (!CheckCuda(cudaMemcpyAsync(cuda_state.dc.ptr, cuda_state.host_dc.ptr, dc_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync pinned dc") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.ac.ptr, cuda_state.host_ac.ptr, ac_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync pinned ac") ||
-        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_offsets.ptr, ac_offsets.data(), offsets_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync ac offsets") ||
-        !CheckCuda(cudaMemcpyAsync(cuda_state.ac_counts.ptr, ac_counts.data(), counts_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync ac counts") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_dc_bases.ptr, chunk_dc_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync chunk dc bases") ||
+        !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_ac_bases.ptr, chunk_ac_bases.data(), chunk_ac_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync chunk ac value bases") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_ac_meta_bases.ptr, chunk_ac_meta_bases.data(), chunk_bases_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync chunk ac bases") ||
         !CheckCuda(cudaMemcpyAsync(cuda_state.chunk_plane_blocks.ptr, chunk_plane_blocks.data(), chunk_plane_blocks_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync chunk plane blocks"))
+    {
+        return false;
+    }
+    if (gpu_ac_meta)
+    {
+        DwaBuildAcMetaKernel<<<static_cast<unsigned int>(chunk_dc_bases.size()), 1, 0, cuda_state.stream>>>(
+            static_cast<uint32_t>(chunk_dc_bases.size()),
+            static_cast<const uint16_t*>(cuda_state.ac.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_ac_bases.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_ac_meta_bases.ptr),
+            static_cast<const uint32_t*>(cuda_state.chunk_plane_blocks.ptr),
+            static_cast<uint32_t*>(cuda_state.ac_offsets.ptr),
+            static_cast<uint32_t*>(cuda_state.ac_counts.ptr));
+        if (!CheckCuda(cudaGetLastError(), error, L"DwaBuildAcMetaKernel"))
+            return false;
+    }
+    else if (!CheckCuda(cudaMemcpyAsync(cuda_state.ac_offsets.ptr, ac_offsets.data(), offsets_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync ac offsets") ||
+             !CheckCuda(cudaMemcpyAsync(cuda_state.ac_counts.ptr, ac_counts.data(), counts_bytes, cudaMemcpyHostToDevice, cuda_state.stream), error, L"cudaMemcpyAsync ac counts"))
     {
         return false;
     }

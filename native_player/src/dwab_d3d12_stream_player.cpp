@@ -27,6 +27,8 @@ namespace
 {
 constexpr uint32_t kBackBufferCount = 3;
 constexpr UINT kSwapchainFrameLatency = 1;
+constexpr double kWarmupSafetySeconds = 12.0;
+constexpr int kWarmupMinimumFrames = 240;
 
 struct Options
 {
@@ -412,6 +414,27 @@ int CountContiguousReady(const dwab_stream::SharedState& shared, int start_frame
             break;
     }
     return count;
+}
+
+int AdaptiveWarmupTarget(
+    const dwab_stream::SharedState& shared,
+    double fill_fps,
+    int playback_fps)
+{
+    const int total = std::max<int>(1, static_cast<int>(shared.frame_count));
+    const int full_runway = std::max<int>(
+        1,
+        std::min<int>(
+            total,
+            std::max<int>(static_cast<int>(shared.active_window), static_cast<int>(shared.slot_count) - 4)));
+
+    const int minimum = std::min<int>(full_runway, kWarmupMinimumFrames);
+    if (fill_fps <= static_cast<double>(playback_fps))
+        return full_runway;
+
+    const double deficit_fps = fill_fps - static_cast<double>(playback_fps);
+    const int adaptive = minimum + static_cast<int>(std::ceil(deficit_fps * kWarmupSafetySeconds));
+    return std::clamp(adaptive, minimum, full_runway);
 }
 
 const wchar_t* TextureFormatName(uint32_t format)
@@ -1482,6 +1505,9 @@ int wmain(int argc, wchar_t** argv)
     auto next_title = std::chrono::steady_clock::now();
     auto next_warmup_preview = std::chrono::steady_clock::now();
     const auto warmup_started = std::chrono::steady_clock::now();
+    auto last_warmup_sample = warmup_started;
+    int last_ready_count = 0;
+    double warmup_fill_fps = 0.0;
     while (!app.quit && std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now() - warmup_started).count() < app.options.warmup_ms)
     {
@@ -1492,16 +1518,28 @@ int wmain(int argc, wchar_t** argv)
         }
 
         RefreshSnapshotAndCache(50);
-        const int warmup_target = std::max<int>(
+        const int full_warmup_target = std::max<int>(
             1,
             std::min<int>(
                 static_cast<int>(app.snapshot.frame_count),
                 std::max<int>(static_cast<int>(app.snapshot.active_window), static_cast<int>(app.snapshot.slot_count) - 4)));
-        const int ready_count = CountContiguousReady(app.snapshot, 0, warmup_target);
+        const int ready_count = CountContiguousReady(app.snapshot, 0, full_warmup_target);
+        const auto now = std::chrono::steady_clock::now();
+        const double sample_seconds = std::chrono::duration<double>(now - last_warmup_sample).count();
+        if (sample_seconds >= 0.25)
+        {
+            const int ready_delta = std::max(0, ready_count - last_ready_count);
+            const double instant_fps = static_cast<double>(ready_delta) / sample_seconds;
+            warmup_fill_fps = warmup_fill_fps <= 0.0
+                ? instant_fps
+                : (warmup_fill_fps * 0.70 + instant_fps * 0.30);
+            last_ready_count = ready_count;
+            last_warmup_sample = now;
+        }
+        const int warmup_target = AdaptiveWarmupTarget(app.snapshot, warmup_fill_fps, app.options.fps);
         if (ready_count >= warmup_target)
             break;
 
-        const auto now = std::chrono::steady_clock::now();
         if (now >= next_warmup_preview && CachedReadySlot(app.current_frame) >= 0)
         {
             RenderCurrentFrame();

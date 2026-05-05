@@ -207,7 +207,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         }
         else if (arg == L"--chunk-threads" && i + 1 < argc)
         {
-            options.chunk_threads = std::clamp(_wtoi(argv[++i]), 1, 64);
+            options.chunk_threads = std::clamp(_wtoi(argv[++i]), 1, 128);
         }
         else if (arg == L"--run-frames" && i + 1 < argc)
         {

@@ -769,6 +769,89 @@ exr_result_t CachedFastHufDecode(
     const uint8_t* src,
     uint64_t src_bits,
     uint16_t* dst,
+    uint64_t dst_count)
+{
+    if (!src || !dst)
+        return EXR_ERR_INVALID_ARGUMENT;
+    if (src_bits <= 128)
+        return EXR_ERR_INVALID_ARGUMENT;
+
+    uint64_t bits_left = src_bits - 128;
+    const uint8_t* cursor = src + 16;
+    uint64_t buffer = ReadBE64Safe(src);
+    uint64_t buffer_back = ReadBE64Safe(src + 8);
+    int buffer_bits = 64;
+    int buffer_back_bits = 64;
+    uint64_t dst_index = 0;
+
+    while (dst_index < dst_count)
+    {
+        int symbol = 0;
+        int code_len = 0;
+        if (decoder.table_min <= buffer)
+        {
+            const int table_index = static_cast<int>(buffer >> kFastHufIndexShift);
+            code_len = decoder.table_code_len[table_index];
+            symbol = decoder.table_symbol[table_index];
+            if (code_len <= 0)
+                return EXR_ERR_CORRUPT_CHUNK;
+        }
+        else
+        {
+            if (buffer_bits < 64)
+            {
+                FastHufRefill(buffer, buffer_bits, buffer_back, buffer_back_bits, cursor, bits_left);
+                buffer_bits = 64;
+            }
+            code_len = kFastHufTableBits + 1;
+            while (decoder.lj_base[code_len] > buffer)
+                ++code_len;
+            if (code_len > decoder.max_code_length)
+                return EXR_ERR_CORRUPT_CHUNK;
+            const uint64_t id = decoder.lj_offset[code_len] + (buffer >> (64 - code_len));
+            if (id >= decoder.num_symbols)
+                return EXR_ERR_CORRUPT_CHUNK;
+            symbol = static_cast<int>(decoder.id_to_symbol[id]);
+        }
+
+        buffer <<= code_len;
+        buffer_bits -= code_len;
+
+        if (symbol == decoder.rle_symbol)
+        {
+            if (buffer_bits < 8)
+            {
+                FastHufRefill(buffer, buffer_bits, buffer_back, buffer_back_bits, cursor, bits_left);
+                buffer_bits = 64;
+            }
+            const uint32_t rle_count = static_cast<uint32_t>(buffer >> 56);
+            if (dst_index < 1 || rle_count == 0 || dst_index + rle_count > dst_count)
+                return EXR_ERR_CORRUPT_CHUNK;
+            std::fill_n(dst + dst_index, rle_count, dst[dst_index - 1]);
+            dst_index += rle_count;
+            buffer <<= 8;
+            buffer_bits -= 8;
+        }
+        else
+        {
+            dst[dst_index++] = static_cast<uint16_t>(symbol);
+        }
+
+        if (buffer_bits < kFastHufTableBits)
+        {
+            FastHufRefill(buffer, buffer_bits, buffer_back, buffer_back_bits, cursor, bits_left);
+            buffer_bits = 64;
+        }
+    }
+
+    return bits_left == 0 ? EXR_ERR_SUCCESS : EXR_ERR_CORRUPT_CHUNK;
+}
+
+exr_result_t CachedFastHufDecodeWithMeta(
+    const CachedFastHufDecoder& decoder,
+    const uint8_t* src,
+    uint64_t src_bits,
+    uint16_t* dst,
     uint64_t dst_count,
     uint32_t ac_base = 0,
     uint32_t component_blocks = 0,
@@ -985,17 +1068,22 @@ exr_result_t CachedFastHufDecompress(
     std::shared_ptr<const CachedFastHufDecoder> decoder = GetCachedFastHufDecoder(table, table_size, im, iM);
     if (!decoder)
         return EXR_ERR_INVALID_ARGUMENT;
-    return CachedFastHufDecode(
-        *decoder,
-        data,
-        bit_count,
-        out,
-        output_count,
-        ac_base,
-        component_blocks,
-        ac_offsets,
-        ac_counts,
-        built_meta);
+    if (ac_offsets && ac_counts && component_blocks > 0)
+    {
+        return CachedFastHufDecodeWithMeta(
+            *decoder,
+            data,
+            bit_count,
+            out,
+            output_count,
+            ac_base,
+            component_blocks,
+            ac_offsets,
+            ac_counts,
+            built_meta);
+    }
+
+    return CachedFastHufDecode(*decoder, data, bit_count, out, output_count);
 }
 
 bool DecompressAc(

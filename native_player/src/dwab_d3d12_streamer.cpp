@@ -685,7 +685,7 @@ int wmain(int argc, wchar_t** argv)
         }
         else if (arg == L"--chunk-threads" && (i + 1) < argc)
         {
-            g.chunk_threads = std::clamp(_wtoi(argv[++i]), 1, 64);
+            g.chunk_threads = std::clamp(_wtoi(argv[++i]), 1, 128);
         }
         else if (arg == L"--trace-log" && (i + 1) < argc)
         {

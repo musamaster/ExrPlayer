@@ -26,6 +26,7 @@ using Microsoft::WRL::ComPtr;
 namespace
 {
 constexpr uint32_t kBackBufferCount = 3;
+constexpr UINT kSwapchainFrameLatency = 1;
 
 struct Options
 {
@@ -37,17 +38,17 @@ struct Options
     int bc6_quality = 1;
     std::filesystem::path present_log_path;
     uint64_t run_frames = 0;
-    int warmup_ms = 12000;
+    int warmup_ms = 30000;
     bool update_title = true;
     UINT sync_interval = 1;
     bool software_pace = false;
-    bool wait_frame_latency = true;
+    bool wait_frame_latency = false;
     std::filesystem::path sidecar_trace_log_path;
-    int prepare_workers = 1;
+    int prepare_workers = 4;
     int prepare_slots = 128;
-    int prepare_ahead = 640;
+    int prepare_ahead = 1024;
     int active_window = 384;
-    int chunk_threads = 64;
+    int chunk_threads = 12;
 };
 
 struct SharedView
@@ -105,6 +106,24 @@ std::wstring NormalizeStreamName(const std::wstring& raw)
     if (raw.find(L'\\') != std::wstring::npos)
         return raw;
     return L"Local\\DwabStreamD3D12_v2_" + raw;
+}
+
+std::wstring SafeStreamLeaf(std::wstring text)
+{
+    for (wchar_t& ch : text)
+    {
+        if (!std::iswalnum(ch))
+            ch = L'_';
+    }
+    return text.empty() ? L"default" : text;
+}
+
+std::wstring MakeUniqueLaunchStreamName(const std::wstring& leaf)
+{
+    return L"Local\\DwabStreamD3D12_v2_" +
+        SafeStreamLeaf(leaf) +
+        L"_" + std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetTickCount64());
 }
 
 D3D12_RESOURCE_BARRIER Transition(
@@ -260,11 +279,12 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
     return true;
 }
 
-bool LaunchSidecar(const Options& options, ProcessHandle& out_process, std::wstring& error)
+bool LaunchSidecar(const Options& options, const std::wstring& stream_name, ProcessHandle& out_process, std::wstring& error)
 {
     const std::filesystem::path sidecar = ExeDirectory() / L"dwab_d3d12_streamer.exe";
     std::wstring command = Quote(sidecar.wstring()) + L" " + Quote(options.folder.wstring()) +
         L" --serve --format " + Quote(options.texture_format) +
+        L" --stream-name " + Quote(stream_name) +
         L" --prepare-workers " + std::to_wstring(options.prepare_workers) +
         L" --prepare-slots " + std::to_wstring(options.prepare_slots) +
         L" --prepare-ahead " + std::to_wstring(options.prepare_ahead) +
@@ -461,7 +481,7 @@ public:
             error = HresultMessage(L"ResizeBuffers", hr);
             return false;
         }
-        swapchain_->SetMaximumFrameLatency(1);
+        swapchain_->SetMaximumFrameLatency(kSwapchainFrameLatency);
         frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
         backbuffer_width_ = width;
         backbuffer_height_ = height;
@@ -640,7 +660,7 @@ private:
             return false;
         }
         swapchain1.As(&swapchain_);
-        swapchain_->SetMaximumFrameLatency(1);
+        swapchain_->SetMaximumFrameLatency(kSwapchainFrameLatency);
         frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
         backbuffer_width_ = desc.Width;
         backbuffer_height_ = desc.Height;
@@ -988,6 +1008,7 @@ struct PresentSample
     double wait_latency_ms = 0.0;
     double lookup_ms = 0.0;
     double render_ms = 0.0;
+    uint32_t held = 0;
 };
 
 struct PresentStats
@@ -996,7 +1017,9 @@ struct PresentStats
     LARGE_INTEGER last_frame {};
     uint64_t frames = 0;
     uint64_t slow_frames = 0;
+    uint64_t jitter_frames = 0;
     uint64_t missed_frames = 0;
+    uint64_t held_frames = 0;
     uint64_t samples_written = 0;
     double measured_fps = 0.0;
     double max_frame_ms = 0.0;
@@ -1009,7 +1032,9 @@ struct PresentStats
         QueryPerformanceCounter(&last_frame);
         frames = 0;
         slow_frames = 0;
+        jitter_frames = 0;
         missed_frames = 0;
+        held_frames = 0;
         samples_written = 0;
         measured_fps = 0.0;
         max_frame_ms = 0.0;
@@ -1039,7 +1064,8 @@ struct PresentStats
         const dwab_stream::SharedState* stream,
         double wait_latency_ms,
         double lookup_ms,
-        double render_ms)
+        double render_ms,
+        bool held = false)
     {
         LARGE_INTEGER now {};
         QueryPerformanceCounter(&now);
@@ -1051,12 +1077,17 @@ struct PresentStats
             last_present_ms = present_ms;
             max_frame_ms = std::max(max_frame_ms, frame_ms);
             if (frame_ms > target_ms + 1.0)
+                ++jitter_frames;
+            if (held || frame_ms > target_ms * 1.5)
                 ++slow_frames;
             measured_fps = frame_ms > 0.0 ? 1000.0 / frame_ms : 0.0;
+            if (held)
+                ++held_frames;
         }
         else
         {
             ++missed_frames;
+            ++slow_frames;
         }
 
         if (!samples.empty() || samples.capacity() > 0)
@@ -1073,7 +1104,8 @@ struct PresentStats
                 stream ? stream->last_upload_ms : 0.0,
                 wait_latency_ms,
                 lookup_ms,
-                render_ms
+                render_ms,
+                held ? 1u : 0u
             });
         }
     }
@@ -1096,6 +1128,7 @@ struct App
     PresentStats present_stats;
     uint32_t protected_slot_cursor = 0;
     double last_wait_latency_ms = 0.0;
+    bool last_presented = true;
 };
 
 App* g_app = nullptr;
@@ -1191,7 +1224,7 @@ void ProtectSlotForPlayback(int slot)
     MemoryBarrier();
 }
 
-bool RenderFrame(int frame)
+bool RenderFrame(int frame, bool update_stream_request = true, bool held = false)
 {
     if (!g_app || !g_app->stream.shared)
         return false;
@@ -1200,7 +1233,8 @@ bool RenderFrame(int frame)
     LARGE_INTEGER render_started {};
     LARGE_INTEGER render_finished {};
     QueryPerformanceCounter(&lookup_started);
-    RequestFrame(*g_app->stream.shared, frame);
+    if (update_stream_request)
+        RequestFrame(*g_app->stream.shared, frame);
     int slot = CachedReadySlot(frame);
     dwab_stream::SlotState slot_state {};
     if (slot >= 0 && !ReadLiveReadySlot(slot, frame, slot_state))
@@ -1248,7 +1282,7 @@ bool RenderFrame(int frame)
     const double lookup_ms = g_app->present_stats.TicksToMs(render_started.QuadPart - lookup_started.QuadPart);
     const double render_ms = g_app->present_stats.TicksToMs(render_finished.QuadPart - render_started.QuadPart);
     g_app->current_frame = frame;
-    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms);
+    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held);
     return true;
 }
 
@@ -1268,9 +1302,11 @@ void UpdateTitle(HWND hwnd)
           << L"  " << (g_app->playing ? L"playing" : L"paused")
           << L"  fps " << static_cast<int>(g_app->present_stats.measured_fps + 0.5)
           << L"  pdrops " << g_app->present_stats.slow_frames
+          << L"  jitter " << g_app->present_stats.jitter_frames
           << L"  max " << static_cast<int>(g_app->present_stats.max_frame_ms + 0.5) << L"ms"
           << L"  fmt " << TextureFormatName(g_app->snapshot.texture_format)
           << L"  resident " << g_app->snapshot.resident_count << L"/" << g_app->snapshot.active_window
+          << L"  held " << g_app->present_stats.held_frames
           << L"  misses " << g_app->misses
           << L"  underruns " << g_app->underruns;
     SetWindowTextW(hwnd, title.str().c_str());
@@ -1284,7 +1320,7 @@ void WritePresentLog()
     std::ofstream log(g_app->options.present_log_path, std::ios::binary);
     if (!log)
         return;
-    log << "sample,frame,presentMs,frameMs,miss,resident,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs\n";
+    log << "sample,frame,presentMs,frameMs,miss,held,resident,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs\n";
     for (size_t i = 0; i < g_app->present_stats.samples.size(); ++i)
     {
         const auto& sample = g_app->present_stats.samples[i];
@@ -1293,6 +1329,7 @@ void WritePresentLog()
             << sample.present_ms << ','
             << sample.frame_ms << ','
             << sample.miss << ','
+            << sample.held << ','
             << sample.resident << ','
             << sample.uploads << ','
             << sample.prepares << ','
@@ -1302,6 +1339,20 @@ void WritePresentLog()
             << sample.lookup_ms << ','
             << sample.render_ms << '\n';
     }
+}
+
+void PrintPresentSummary()
+{
+    if (!g_app)
+        return;
+    std::wcout << L"summary frames=" << g_app->present_stats.frames
+               << L" pdrops=" << g_app->present_stats.slow_frames
+               << L" jitter=" << g_app->present_stats.jitter_frames
+               << L" held=" << g_app->present_stats.held_frames
+               << L" misses=" << g_app->present_stats.missed_frames
+               << L" underruns=" << g_app->underruns
+               << L" maxFrameMs=" << g_app->present_stats.max_frame_ms
+               << L"\n";
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -1360,8 +1411,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 int wmain(int argc, wchar_t** argv)
 {
     timeBeginPeriod(1);
-    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     DWORD avrt_task_index = 0;
     HANDLE avrt_handle = AvSetMmThreadCharacteristicsW(L"Playback", &avrt_task_index);
     if (avrt_handle)
@@ -1372,11 +1423,13 @@ int wmain(int argc, wchar_t** argv)
     if (!ParseOptions(argc, argv, app.options))
         return 1;
     app.present_stats.Initialize(!app.options.present_log_path.empty());
-
     std::wstring error;
+    const std::wstring stream_name = app.options.launch_sidecar
+        ? MakeUniqueLaunchStreamName(app.options.stream_leaf)
+        : NormalizeStreamName(app.options.stream_leaf);
     if (app.options.launch_sidecar)
     {
-        if (!LaunchSidecar(app.options, app.sidecar, error))
+        if (!LaunchSidecar(app.options, stream_name, app.sidecar, error))
         {
             std::wcerr << error << L"\n";
             return 2;
@@ -1384,7 +1437,6 @@ int wmain(int argc, wchar_t** argv)
         std::wcout << L"launched sidecar pid=" << GetProcessId(app.sidecar.process) << L"\n";
     }
 
-    const std::wstring stream_name = NormalizeStreamName(app.options.stream_leaf);
     if (!OpenSharedStream(stream_name, 15000, app.stream, error))
     {
         std::wcerr << error << L"\n";
@@ -1392,16 +1444,6 @@ int wmain(int argc, wchar_t** argv)
     }
 
     RequestFrame(*app.stream.shared, 0);
-    const auto warmup_started = std::chrono::steady_clock::now();
-    while (std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now() - warmup_started).count() < app.options.warmup_ms)
-    {
-        RefreshSnapshotAndCache(100);
-        const int warmup_target = std::max<int>(1, app.snapshot.active_window);
-        if (CountContiguousReady(app.snapshot, 0, warmup_target) >= warmup_target)
-            break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
     RefreshSnapshotAndCache(1000);
 
     WNDCLASSW wc {};
@@ -1436,14 +1478,61 @@ int wmain(int argc, wchar_t** argv)
         return 5;
     }
 
+    MSG msg {};
+    auto next_title = std::chrono::steady_clock::now();
+    auto next_warmup_preview = std::chrono::steady_clock::now();
+    const auto warmup_started = std::chrono::steady_clock::now();
+    while (!app.quit && std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - warmup_started).count() < app.options.warmup_ms)
+    {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        RefreshSnapshotAndCache(50);
+        const int warmup_target = std::max<int>(
+            1,
+            std::min<int>(
+                static_cast<int>(app.snapshot.frame_count),
+                std::max<int>(static_cast<int>(app.snapshot.active_window), static_cast<int>(app.snapshot.slot_count) - 4)));
+        const int ready_count = CountContiguousReady(app.snapshot, 0, warmup_target);
+        if (ready_count >= warmup_target)
+            break;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_warmup_preview && CachedReadySlot(app.current_frame) >= 0)
+        {
+            RenderCurrentFrame();
+            next_warmup_preview = now + std::chrono::milliseconds(250);
+        }
+        if (app.options.update_title && now >= next_title)
+        {
+            UpdateTitle(hwnd);
+            next_title = now + std::chrono::seconds(1);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    RefreshSnapshotAndCache(1000);
+    if (app.quit)
+    {
+        app.renderer.Shutdown();
+        if (app.sidecar.process)
+            TerminateProcess(app.sidecar.process, 0);
+        if (avrt_handle)
+            AvRevertMmThreadCharacteristics(avrt_handle);
+        timeEndPeriod(1);
+        return 0;
+    }
+
     RenderCurrentFrame();
     app.present_stats.Initialize(!app.options.present_log_path.empty());
-    auto next_title = std::chrono::steady_clock::now();
+    next_title = std::chrono::steady_clock::now();
     auto next_snapshot = std::chrono::steady_clock::now();
     const auto frame_duration = std::chrono::microseconds(1000000 / std::max(1, app.options.fps));
     auto next_present_time = std::chrono::steady_clock::now();
 
-    MSG msg {};
     while (!app.quit)
     {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
@@ -1463,8 +1552,12 @@ int wmain(int argc, wchar_t** argv)
         {
             const int total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
             const int next_frame = WrapFrame(app.current_frame + 1, total);
-            if (CachedReadySlot(next_frame) < 0)
+            bool next_ready = CachedReadySlot(next_frame) >= 0;
+            if (!next_ready)
+            {
                 RefreshSnapshotAndCache(0);
+                next_ready = CachedReadySlot(next_frame) >= 0;
+            }
             RequestFrame(*app.stream.shared, next_frame);
             if (app.options.software_pace)
             {
@@ -1478,7 +1571,7 @@ int wmain(int argc, wchar_t** argv)
                         Sleep(0);
                 }
             }
-            else if (app.options.wait_frame_latency)
+            else if (app.options.wait_frame_latency && app.last_presented)
             {
                 LARGE_INTEGER wait_started {};
                 LARGE_INTEGER wait_finished {};
@@ -1492,10 +1585,19 @@ int wmain(int argc, wchar_t** argv)
                 app.last_wait_latency_ms = 0.0;
             }
             const auto frame_start_time = std::chrono::steady_clock::now();
-            if (!RenderFrame(next_frame))
+            if (!next_ready)
+            {
+                RefreshSnapshotAndCache(0);
+                next_ready = CachedReadySlot(next_frame) >= 0;
+            }
+            const int frame_to_render = next_ready ? next_frame : app.current_frame;
+            app.last_presented = RenderFrame(frame_to_render, next_ready, !next_ready);
+            if (!next_ready)
+                ++app.underruns;
+            if (!app.last_presented)
             {
                 ++app.underruns;
-                Sleep(1);
+                Sleep(0);
             }
             if (app.options.software_pace)
             {
@@ -1523,6 +1625,7 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
+    PrintPresentSummary();
     WritePresentLog();
     app.renderer.Shutdown();
     if (app.sidecar.process)

@@ -6,7 +6,7 @@ namespace dwab_stream
 {
 constexpr uint32_t kMagic = 0x42574144; // DWAB
 constexpr uint32_t kVersion = 1;
-constexpr uint32_t kMaxSlots = 1024;
+constexpr uint32_t kMaxSlots = 2048;
 constexpr uint32_t kProtectedSlots = 4;
 constexpr uint32_t kMaxPathChars = 520;
 constexpr uint32_t kMaxNameChars = 64;

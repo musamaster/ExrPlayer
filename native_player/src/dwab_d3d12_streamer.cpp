@@ -24,11 +24,11 @@ namespace
 {
 enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4 };
 constexpr int kReservedSlot = -2;
-constexpr int kRingSlots = 1024;
+constexpr int kRingSlots = 1536;
 constexpr int kDefaultActiveWindowSlots = 384;
 constexpr int kDefaultPrepareSlots = 128;
-constexpr int kDefaultPrepareAheadFrames = 640;
-constexpr int kDefaultPrepareWorkers = 24;
+constexpr int kDefaultPrepareAheadFrames = 1024;
+constexpr int kDefaultPrepareWorkers = 4;
 constexpr int kPlaybackPrepareLead = 96;
 
 struct State
@@ -61,9 +61,10 @@ struct State
     int prepare_slots = kDefaultPrepareSlots;
     int prepare_workers = kDefaultPrepareWorkers;
     int prepare_ahead_frames = kDefaultPrepareAheadFrames;
-    int chunk_threads = 1;
+    int chunk_threads = 12;
     DWORD parent_pid = 0;
     HANDLE parent_process = nullptr;
+    std::wstring stream_name_override;
     D3D12SharedTextureRing::OutputFormat output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
     int bc6_quality = 1;
 };
@@ -105,6 +106,15 @@ int PrepareWindowSize()
     if (total <= 0)
         return 0;
     return std::min<int>(total, std::max<int>(ActiveWindowSize(), std::max<int>(1, g.prepare_ahead_frames)));
+}
+
+int PrefillWindowSize()
+{
+    const int total = static_cast<int>(g.states.size());
+    if (total <= 0)
+        return 0;
+    const int usable_slots = std::max<int>(1, static_cast<int>(g.ring.SlotCount()) - 4);
+    return std::min<int>(total, usable_slots);
 }
 
 int PreparedLeadLocked()
@@ -223,6 +233,9 @@ int AcquireUploadSlotLocked(int frame_index)
 
 std::wstring MakeStreamName(const std::filesystem::path& folder)
 {
+    if (!g.stream_name_override.empty())
+        return g.stream_name_override;
+
     std::wstring name = folder.filename().wstring();
     if (name.empty())
         name = L"default";
@@ -316,9 +329,23 @@ void PublishSlot(size_t slot_index)
     const auto& info = g.ring.GetSlotInfo(slot_index);
     auto& out = g.shared->slots[slot_index];
     out.frame_index = info.frame_index;
-    out.ready = (info.ready && IsFrameInActiveWindow(info.frame_index)) ? 1u : 0u;
+    out.ready = info.ready ? 1u : 0u;
     out.upload_serial = info.upload_serial;
     CopyWideTruncated(out.shared_texture_name, dwab_stream::kMaxNameChars, info.shared_name);
+}
+
+void PublishAllSlotsStable()
+{
+    if (!g.shared)
+        return;
+    ++g.shared->present_serial;
+    MemoryBarrier();
+    const size_t slot_count = std::min<size_t>(g.ring.SlotCount(), dwab_stream::kMaxSlots);
+    for (size_t slot = 0; slot < slot_count; ++slot)
+        PublishSlot(slot);
+    g.shared->current_frame = g.current.load();
+    MemoryBarrier();
+    ++g.shared->present_serial;
 }
 
 void PublishSlotStable(size_t slot_index)
@@ -428,7 +455,11 @@ int FindPrepareJobLocked()
     const int total = static_cast<int>(g.states.size());
     const int start = RequestedFrame();
     const int window = PrepareWindowSize();
-    const int max_playback_lead = std::min(window, ActiveWindowSize() + kPlaybackPrepareLead);
+    const int prefill_window = PrefillWindowSize();
+    const bool prefill = g.uploads.load() < prefill_window;
+    const int max_playback_lead = prefill
+        ? std::min(window, prefill_window)
+        : std::min(window, ActiveWindowSize() + kPlaybackPrepareLead);
     if (PreparedLeadLocked() >= max_playback_lead)
         return -1;
     for (int offset = 0; offset < window; ++offset)
@@ -498,7 +529,8 @@ int FindUploadJobLocked()
 {
     const int total = static_cast<int>(g.states.size());
     const int start = RequestedFrame();
-    const int window = ActiveWindowSize();
+    const int prefill_window = PrefillWindowSize();
+    const int window = g.uploads.load() < prefill_window ? prefill_window : ActiveWindowSize();
     for (int offset = 0; offset < window; ++offset)
     {
         const int frame = WrapFrame(start + offset);
@@ -631,6 +663,10 @@ int wmain(int argc, wchar_t** argv)
         else if (arg == L"--parent-pid" && (i + 1) < argc)
         {
             g.parent_pid = static_cast<DWORD>(_wtoi(argv[++i]));
+        }
+        else if (arg == L"--stream-name" && (i + 1) < argc)
+        {
+            g.stream_name_override = argv[++i];
         }
         else if (arg == L"--bc6u")
         {
@@ -799,6 +835,7 @@ int wmain(int argc, wchar_t** argv)
         if (request_serial != last_request_serial)
         {
             last_request_serial = request_serial;
+            PublishAllSlotsStable();
             g.cv.notify_one();
         }
 

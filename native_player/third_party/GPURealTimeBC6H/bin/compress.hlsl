@@ -753,6 +753,13 @@ void CSMain(uint3 groupID : SV_GroupID,
 		texels[14] = float3(block3X.x, block3Y.x, block3Z.x);
 		texels[15] = float3(block3X.y, block3Y.y, block3Z.y);
 
+		// BC6H_UF16 is unsigned HDR; keep negative EXR values from poisoning endpoint fitting.
+		[unroll]
+		for (uint texelIndex = 0; texelIndex < 16; ++texelIndex)
+		{
+			texels[texelIndex] = min(max(texels[texelIndex], 0.0f), HALF_MAX);
+		}
+
 		uint4 block = uint4(0, 0, 0, 0);
 		float blockMSLE = 0.0f;
 

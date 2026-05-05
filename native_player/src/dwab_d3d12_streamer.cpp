@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cwctype>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -23,10 +24,12 @@ namespace
 {
 enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4 };
 constexpr int kReservedSlot = -2;
-constexpr int kRingSlots = 512;
-constexpr int kPrepareSlots = 96;
-constexpr int kPrepareWorkers = 24;
-constexpr int kPrepareAheadFrames = 1024;
+constexpr int kRingSlots = 1024;
+constexpr int kDefaultActiveWindowSlots = 384;
+constexpr int kDefaultPrepareSlots = 128;
+constexpr int kDefaultPrepareAheadFrames = 640;
+constexpr int kDefaultPrepareWorkers = 24;
+constexpr int kPlaybackPrepareLead = 96;
 
 struct State
 {
@@ -37,6 +40,7 @@ struct State
     std::vector<int> slot_to_frame;
     std::vector<std::shared_ptr<CudaDwabPreparedFrame>> prepared;
     std::vector<int> prepared_slot;
+    std::vector<std::chrono::high_resolution_clock::time_point> prepared_ready_time;
     std::vector<std::shared_ptr<CudaDwabPreparedFrame>> slots;
     std::vector<int> free_slots;
     std::mutex mutex;
@@ -50,12 +54,26 @@ struct State
     HANDLE shared_mapping = nullptr;
     dwab_stream::SharedState* shared = nullptr;
     int upload_cursor = 0;
+    std::filesystem::path trace_log_path;
+    std::ofstream trace_log;
+    std::mutex trace_mutex;
+    int active_window_slots = kDefaultActiveWindowSlots;
+    int prepare_slots = kDefaultPrepareSlots;
+    int prepare_workers = kDefaultPrepareWorkers;
+    int prepare_ahead_frames = kDefaultPrepareAheadFrames;
     DWORD parent_pid = 0;
     HANDLE parent_process = nullptr;
     D3D12SharedTextureRing::OutputFormat output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
+    int bc6_quality = 1;
 };
 
 State g;
+using Clock = std::chrono::high_resolution_clock;
+
+double MsBetween(Clock::time_point start, Clock::time_point end)
+{
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
 
 int WrapFrame(int frame)
 {
@@ -76,7 +94,8 @@ int ActiveWindowSize()
     const int total = static_cast<int>(g.states.size());
     if (total <= 0)
         return 0;
-    return std::min<int>(total, std::max<int>(1, static_cast<int>(g.ring.SlotCount()) - 4));
+    const int usable_slots = std::max<int>(1, static_cast<int>(g.ring.SlotCount()) - 4);
+    return std::min<int>(total, std::min<int>(usable_slots, std::max<int>(1, g.active_window_slots)));
 }
 
 int PrepareWindowSize()
@@ -84,7 +103,26 @@ int PrepareWindowSize()
     const int total = static_cast<int>(g.states.size());
     if (total <= 0)
         return 0;
-    return std::min<int>(total, std::max<int>(ActiveWindowSize(), kPrepareAheadFrames));
+    return std::min<int>(total, std::max<int>(ActiveWindowSize(), std::max<int>(1, g.prepare_ahead_frames)));
+}
+
+int PreparedLeadLocked()
+{
+    const int total = static_cast<int>(g.states.size());
+    if (total <= 0)
+        return 0;
+    const int start = RequestedFrame();
+    const int window = PrepareWindowSize();
+    int lead = 0;
+    for (int offset = 0; offset < window; ++offset)
+    {
+        const int frame = WrapFrame(start + offset);
+        const uint8_t state = g.states[static_cast<size_t>(frame)];
+        if (state != Prepared && state != Uploading && state != Resident)
+            break;
+        ++lead;
+    }
+    return lead;
 }
 
 dwab_stream::TextureFormat ProtocolTextureFormat()
@@ -97,6 +135,22 @@ dwab_stream::TextureFormat ProtocolTextureFormat()
 const wchar_t* OutputFormatName()
 {
     return g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u ? L"bc6u" : L"rgba16f";
+}
+
+int ParseBc6Quality(const std::wstring& value)
+{
+    std::wstring lower = value;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    if (lower == L"fast" || lower == L"0")
+        return 0;
+    if (lower == L"normal" || lower == L"high" || lower == L"quality" || lower == L"1")
+        return 1;
+    return std::clamp(_wtoi(lower.c_str()), 0, 1);
+}
+
+const wchar_t* Bc6QualityName()
+{
+    return g.bc6_quality <= 0 ? L"fast" : L"normal";
 }
 
 int ForwardDistance(int from_frame, int to_frame)
@@ -113,6 +167,18 @@ bool IsFrameInActiveWindow(int frame_index)
     return frame_index >= 0 && window > 0 && ForwardDistance(RequestedFrame(), frame_index) < window;
 }
 
+bool IsUploadSlotProtected(size_t slot)
+{
+    if (!g.shared)
+        return false;
+    for (uint32_t i = 0; i < dwab_stream::kProtectedSlots; ++i)
+    {
+        if (g.shared->protected_slots[i] == static_cast<int32_t>(slot))
+            return true;
+    }
+    return false;
+}
+
 int AcquireUploadSlotLocked(int frame_index)
 {
     if (frame_index >= 0 && frame_index < static_cast<int>(g.frame_to_slot.size()))
@@ -124,6 +190,8 @@ int AcquireUploadSlotLocked(int frame_index)
 
     for (size_t slot = 0; slot < g.slot_to_frame.size(); ++slot)
     {
+        if (IsUploadSlotProtected(slot))
+            continue;
         if (g.slot_to_frame[slot] == -1)
         {
             g.slot_to_frame[slot] = kReservedSlot;
@@ -133,6 +201,8 @@ int AcquireUploadSlotLocked(int frame_index)
 
     for (size_t slot = 0; slot < g.slot_to_frame.size(); ++slot)
     {
+        if (IsUploadSlotProtected(slot))
+            continue;
         const int old_frame = g.slot_to_frame[slot];
         if (old_frame < 0 || IsFrameInActiveWindow(old_frame))
             continue;
@@ -211,7 +281,9 @@ bool InitShared(const std::wstring& name, const std::filesystem::path& folder, s
     g.shared->direct_gpu_textures = 3u;
     g.shared->state = static_cast<uint32_t>(dwab_stream::StreamState::Caching);
     g.shared->texture_format = static_cast<uint32_t>(ProtocolTextureFormat());
-    g.shared->compression_flags = g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u ? 1u : 0u;
+    g.shared->compression_flags = g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u
+        ? (1u | (static_cast<uint32_t>(g.bc6_quality) << 8))
+        : 0u;
     CopyWideTruncated(g.shared->stream_name, dwab_stream::kMaxNameChars, name);
     CopyWideTruncated(g.shared->sequence_path, dwab_stream::kMaxPathChars, folder.wstring());
     for (size_t i = 0; i < g.ring.SlotCount() && i < dwab_stream::kMaxSlots; ++i)
@@ -248,17 +320,43 @@ void PublishSlot(size_t slot_index)
     CopyWideTruncated(out.shared_texture_name, dwab_stream::kMaxNameChars, info.shared_name);
 }
 
-void PublishStats(dwab_stream::StreamState state)
+void PublishSlotStable(size_t slot_index)
 {
     if (!g.shared)
         return;
     ++g.shared->present_serial;
+    MemoryBarrier();
+    PublishSlot(slot_index);
+    g.shared->current_frame = g.current.load();
+    MemoryBarrier();
+    ++g.shared->present_serial;
+}
+
+void PublishSlotReservedStable(size_t slot_index)
+{
+    if (!g.shared || slot_index >= dwab_stream::kMaxSlots)
+        return;
+    ++g.shared->present_serial;
+    MemoryBarrier();
+    auto& out = g.shared->slots[slot_index];
+    out.frame_index = -1;
+    out.ready = 0;
+    MemoryBarrier();
+    ++g.shared->present_serial;
+}
+
+void PublishStats(dwab_stream::StreamState state)
+{
+    if (!g.shared)
+        return;
     int resident = 0;
-    for (size_t i = 0; i < g.ring.SlotCount() && i < dwab_stream::kMaxSlots; ++i)
     {
-        PublishSlot(i);
-        if (g.shared->slots[i].ready)
-            ++resident;
+        std::scoped_lock lock(g.mutex);
+        for (int frame : g.slot_to_frame)
+        {
+            if (frame >= 0)
+                ++resident;
+        }
     }
     g.shared->state = static_cast<uint32_t>(state);
     g.shared->uploads = g.ring.UploadCount();
@@ -268,7 +366,57 @@ void PublishStats(dwab_stream::StreamState state)
     g.shared->active_window = static_cast<int32_t>(ActiveWindowSize());
     g.shared->last_prepare_ms = g.last_prepare_ms.load();
     g.shared->last_upload_ms = g.ring.LastUploadMs();
-    ++g.shared->present_serial;
+    MemoryBarrier();
+}
+
+int ResidentCountLocked()
+{
+    int resident = 0;
+    for (int frame : g.slot_to_frame)
+    {
+        if (frame >= 0)
+            ++resident;
+    }
+    return resident;
+}
+
+void TraceUploadRow(
+    int frame_index,
+    int ring_slot,
+    const CudaDwabPreparedFrame& frame,
+    double queue_wait_ms,
+    double reconstruct_ms,
+    double cuda_copy_ms,
+    double bc6_ms,
+    double upload_total_ms,
+    double publish_ms,
+    double prepare_to_resident_ms,
+    int resident_count)
+{
+    if (!g.trace_log.is_open())
+        return;
+
+    std::scoped_lock trace_lock(g.trace_mutex);
+    g.trace_log
+        << "upload,"
+        << frame_index << ','
+        << ring_slot << ','
+        << frame.prepare_ms << ','
+        << frame.read_ms << ','
+        << frame.cpu_decode_ms << ','
+        << queue_wait_ms << ','
+        << reconstruct_ms << ','
+        << cuda_copy_ms << ','
+        << bc6_ms << ','
+        << upload_total_ms << ','
+        << publish_ms << ','
+        << prepare_to_resident_ms << ','
+        << g.uploads.load() << ','
+        << g.prepares.load() << ','
+        << resident_count << ','
+        << ActiveWindowSize() << ','
+        << RequestedFrame()
+        << '\n';
 }
 
 int FindPrepareJobLocked()
@@ -276,6 +424,9 @@ int FindPrepareJobLocked()
     const int total = static_cast<int>(g.states.size());
     const int start = RequestedFrame();
     const int window = PrepareWindowSize();
+    const int max_playback_lead = std::min(window, ActiveWindowSize() + kPlaybackPrepareLead);
+    if (PreparedLeadLocked() >= max_playback_lead)
+        return -1;
     for (int offset = 0; offset < window; ++offset)
     {
         const int frame = WrapFrame(start + offset);
@@ -290,6 +441,7 @@ int FindPrepareJobLocked()
 
 void PrepareWorker()
 {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     while (!g.stop.load())
     {
         int slot_id = -1;
@@ -322,6 +474,7 @@ void PrepareWorker()
                 g.last_prepare_ms = frame->prepare_ms;
                 g.prepared[static_cast<size_t>(frame_index)] = frame;
                 g.prepared_slot[static_cast<size_t>(frame_index)] = slot_id;
+                g.prepared_ready_time[static_cast<size_t>(frame_index)] = Clock::now();
                 g.states[static_cast<size_t>(frame_index)] = Prepared;
                 ++g.prepares;
             }
@@ -356,11 +509,13 @@ int FindUploadJobLocked()
 
 void UploadWorker()
 {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     while (!g.stop.load())
     {
         int frame_index = -1;
         int prep_slot = -1;
         int ring_slot_id = -1;
+        Clock::time_point prepared_at {};
         std::shared_ptr<CudaDwabPreparedFrame> frame;
         {
             std::unique_lock lock(g.mutex);
@@ -378,15 +533,26 @@ void UploadWorker()
                 g.states[static_cast<size_t>(frame_index)] = Prepared;
                 continue;
             }
+            PublishSlotReservedStable(static_cast<size_t>(ring_slot_id));
             frame = g.prepared[static_cast<size_t>(frame_index)];
             prep_slot = g.prepared_slot[static_cast<size_t>(frame_index)];
+            prepared_at = g.prepared_ready_time[static_cast<size_t>(frame_index)];
             g.prepared[static_cast<size_t>(frame_index)].reset();
             g.prepared_slot[static_cast<size_t>(frame_index)] = -1;
         }
 
         const size_t ring_slot = static_cast<size_t>(ring_slot_id);
         std::wstring error;
+        const auto upload_started = Clock::now();
+        const double queue_wait_ms = prepared_at.time_since_epoch().count() != 0 ? MsBetween(prepared_at, upload_started) : 0.0;
         const bool ok = frame && g.ring.UploadPreparedCudaToSlot(ring_slot, frame_index, *frame, error);
+        const double reconstruct_ms = g.ring.LastReconstructMs();
+        const double cuda_copy_ms = g.ring.LastCudaCopyMs();
+        const double bc6_ms = g.ring.LastBc6DispatchMs();
+        const double upload_total_ms = g.ring.LastUploadMs();
+        double publish_ms = 0.0;
+        double prepare_to_resident_ms = 0.0;
+        int resident_after = 0;
         {
             std::scoped_lock lock(g.mutex);
             if (ok)
@@ -407,7 +573,11 @@ void UploadWorker()
                 g.states[static_cast<size_t>(frame_index)] = Resident;
                 ++g.uploads;
                 g.current = frame_index;
-                PublishSlot(ring_slot);
+                const auto publish_started = Clock::now();
+                PublishSlotStable(ring_slot);
+                publish_ms = MsBetween(publish_started, Clock::now());
+                prepare_to_resident_ms = prepared_at.time_since_epoch().count() != 0 ? MsBetween(prepared_at, Clock::now()) : upload_total_ms;
+                resident_after = ResidentCountLocked();
             }
             else
             {
@@ -420,6 +590,21 @@ void UploadWorker()
                 g.free_slots.push_back(prep_slot);
         }
         g.free_cv.notify_one();
+        if (ok && frame)
+        {
+            TraceUploadRow(
+                frame_index,
+                ring_slot_id,
+                *frame,
+                queue_wait_ms,
+                reconstruct_ms,
+                cuda_copy_ms,
+                bc6_ms,
+                upload_total_ms,
+                publish_ms,
+                prepare_to_resident_ms,
+                resident_after);
+        }
     }
 }
 }
@@ -427,6 +612,7 @@ void UploadWorker()
 int wmain(int argc, wchar_t** argv)
 {
     timeBeginPeriod(1);
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
     const std::filesystem::path folder = argc > 1 ? argv[1] : L"E:\\ExrPlayer\\TestFootage\\Front";
     bool serve = false;
     int max_frames = 240;
@@ -445,6 +631,22 @@ int wmain(int argc, wchar_t** argv)
         else if (arg == L"--bc6u")
         {
             g.output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
+            g.bc6_quality = 1;
+        }
+        else if (arg == L"--bc6u-fast")
+        {
+            g.output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
+            g.bc6_quality = 0;
+        }
+        else if (arg == L"--bc6u-normal" || arg == L"--bc6u-high")
+        {
+            g.output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
+            g.bc6_quality = 1;
+        }
+        else if ((arg == L"--bc6u-quality" || arg == L"--bc6-quality") && (i + 1) < argc)
+        {
+            g.output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
+            g.bc6_quality = ParseBc6Quality(argv[++i]);
         }
         else if (arg == L"--rgba16f")
         {
@@ -461,15 +663,45 @@ int wmain(int argc, wchar_t** argv)
             else
                 std::wcerr << L"warning: unknown texture format '" << value << L"', keeping " << OutputFormatName() << L"\n";
         }
+        else if (arg == L"--prepare-workers" && (i + 1) < argc)
+        {
+            g.prepare_workers = std::clamp(_wtoi(argv[++i]), 1, 96);
+        }
+        else if (arg == L"--prepare-slots" && (i + 1) < argc)
+        {
+            g.prepare_slots = std::clamp(_wtoi(argv[++i]), 8, 512);
+        }
+        else if (arg == L"--prepare-ahead" && (i + 1) < argc)
+        {
+            g.prepare_ahead_frames = std::clamp(_wtoi(argv[++i]), 1, 4096);
+        }
+        else if (arg == L"--active-window" && (i + 1) < argc)
+        {
+            g.active_window_slots = std::clamp(_wtoi(argv[++i]), 1, kRingSlots - 4);
+        }
+        else if (arg == L"--trace-log" && (i + 1) < argc)
+        {
+            g.trace_log_path = argv[++i];
+        }
         else if (!serve)
         {
             max_frames = std::max(1, _wtoi(argv[i]));
         }
     }
 
+    const unsigned int hw_threads = std::max(1u, std::thread::hardware_concurrency());
+    if (g.prepare_workers == kDefaultPrepareWorkers)
+        g.prepare_workers = std::clamp<int>(static_cast<int>(hw_threads + hw_threads / 2), 24, kDefaultPrepareWorkers);
+    g.prepare_slots = std::max(g.prepare_slots, g.prepare_workers * 4);
+
     std::wcerr << L"dwab d3d12 streamer starting folder=" << folder.wstring()
                << L" serve=" << (serve ? L"true" : L"false")
                << L" format=" << OutputFormatName()
+               << L" bc6mode=" << Bc6QualityName()
+               << L" prepareWorkers=" << g.prepare_workers
+               << L" prepareSlots=" << g.prepare_slots
+               << L" prepareAhead=" << g.prepare_ahead_frames
+               << L" activeWindow=" << g.active_window_slots
                << L" parentPid=" << g.parent_pid << L"\n";
 
     if (g.parent_pid != 0)
@@ -494,8 +726,9 @@ int wmain(int argc, wchar_t** argv)
     const std::wstring stream_name = MakeStreamName(folder);
     const size_t ring_slots = std::min<size_t>(kRingSlots, std::max<size_t>(1, g.probe.files.size()));
     std::wcerr << L"initializing d3d12 ring metadata slots=" << ring_slots
-               << L" format=" << OutputFormatName() << L"...\n";
-    if (!g.ring.Initialize(g.probe.first_frame.width, g.probe.first_frame.height, ring_slots, stream_name, g.output_format, error))
+               << L" format=" << OutputFormatName()
+               << L" bc6mode=" << Bc6QualityName() << L"...\n";
+    if (!g.ring.Initialize(g.probe.first_frame.width, g.probe.first_frame.height, ring_slots, stream_name, g.output_format, g.bc6_quality, error))
     {
         std::wcerr << L"d3d12 ring failed: " << error << L"\n";
         return 3;
@@ -514,7 +747,8 @@ int wmain(int argc, wchar_t** argv)
     g.slot_to_frame.assign(g.ring.SlotCount(), -1);
     g.prepared.resize(g.probe.files.size());
     g.prepared_slot.assign(g.probe.files.size(), -1);
-    for (int i = 0; i < kPrepareSlots; ++i)
+    g.prepared_ready_time.resize(g.probe.files.size());
+    for (int i = 0; i < g.prepare_slots; ++i)
     {
         g.slots.push_back(std::make_shared<CudaDwabPreparedFrame>());
         g.free_slots.push_back(i);
@@ -523,8 +757,21 @@ int wmain(int argc, wchar_t** argv)
     std::wcout << L"dwab d3d12 stream shared memory: " << stream_name << L"\n";
     std::wcout << L"shared textures: " << ring_slots << L" size=" << g.probe.first_frame.width << L"x" << g.probe.first_frame.height << L"\n";
 
+    if (!g.trace_log_path.empty())
+    {
+        g.trace_log.open(g.trace_log_path, std::ios::binary);
+        if (g.trace_log)
+        {
+            g.trace_log << "event,frame,slot,prepareTotalMs,fileReadMs,cpuDwabDecodeMs,queueWaitMs,cudaReconstructMs,cudaToD3DCopyMs,bc6CompressUploadMs,uploadTotalMs,publishMs,prepareToResidentMs,uploads,prepares,resident,activeWindow,requestedFrame\n";
+        }
+        else
+        {
+            std::wcerr << L"warning: could not open trace log " << g.trace_log_path.wstring() << L"\n";
+        }
+    }
+
     std::vector<std::thread> workers;
-    for (int i = 0; i < kPrepareWorkers; ++i)
+    for (int i = 0; i < g.prepare_workers; ++i)
         workers.emplace_back(PrepareWorker);
     std::thread uploader(UploadWorker);
 
@@ -543,8 +790,7 @@ int wmain(int argc, wchar_t** argv)
         if (request_serial != last_request_serial)
         {
             last_request_serial = request_serial;
-            g.cv.notify_all();
-            g.free_cv.notify_all();
+            g.cv.notify_one();
         }
 
         const int uploaded = g.uploads.load();
@@ -563,7 +809,7 @@ int wmain(int argc, wchar_t** argv)
         }
         if (!serve && uploaded >= std::min<int>(max_frames, static_cast<int>(g.probe.files.size())))
             break;
-        std::this_thread::sleep_for(serve ? std::chrono::milliseconds(2) : std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(serve ? std::chrono::milliseconds(16) : std::chrono::milliseconds(10));
         if (!serve && std::chrono::steady_clock::now() - started > std::chrono::minutes(5))
             break;
     }
@@ -575,6 +821,8 @@ int wmain(int argc, wchar_t** argv)
         worker.join();
     uploader.join();
     PublishStats(dwab_stream::StreamState::Stopped);
+    if (g.trace_log.is_open())
+        g.trace_log.close();
     ShutdownShared();
     g.ring.Shutdown();
     if (g.parent_process)

@@ -36,6 +36,7 @@ public:
         size_t slot_count,
         const std::wstring& stream_name,
         OutputFormat output_format,
+        int bc6_quality,
         std::wstring& error);
     void Shutdown();
 
@@ -54,6 +55,7 @@ public:
     double LastBc6DispatchMs() const { return last_bc6_dispatch_ms_; }
     double LastGpuWaitMs() const { return last_gpu_wait_ms_; }
     OutputFormat Format() const { return output_format_; }
+    int Bc6Quality() const { return bc6_quality_; }
     DXGI_FORMAT DxgiFormat() const;
 
 private:
@@ -77,6 +79,7 @@ private:
     int block_width_ = 0;
     int block_height_ = 0;
     OutputFormat output_format_ = OutputFormat::Bc6u;
+    int bc6_quality_ = 1;
     std::wstring stream_name_;
     uint64_t upload_count_ = 0;
     double last_upload_ms_ = 0.0;

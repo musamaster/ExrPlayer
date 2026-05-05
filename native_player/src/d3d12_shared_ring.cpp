@@ -7,6 +7,7 @@
 #include <d3dcompiler.h>
 #include <filesystem>
 #include <sstream>
+#include <string>
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
@@ -130,6 +131,7 @@ bool D3D12SharedTextureRing::Initialize(
     size_t slot_count,
     const std::wstring& stream_name,
     OutputFormat output_format,
+    int bc6_quality,
     std::wstring& error)
 {
     Shutdown();
@@ -145,6 +147,7 @@ bool D3D12SharedTextureRing::Initialize(
     block_height_ = static_cast<int>(DivideRoundUp(static_cast<uint32_t>(height_), kBcBlockSize));
     stream_name_ = stream_name;
     output_format_ = output_format;
+    bc6_quality_ = std::clamp(bc6_quality, 0, 1);
     if (!CreateDevice(error))
         return false;
 
@@ -219,6 +222,7 @@ void D3D12SharedTextureRing::Shutdown()
     last_gpu_wait_ms_ = 0.0;
     stream_name_.clear();
     output_format_ = OutputFormat::Bc6u;
+    bc6_quality_ = 1;
 }
 
 DXGI_FORMAT D3D12SharedTextureRing::DxgiFormat() const
@@ -278,8 +282,10 @@ bool D3D12SharedTextureRing::CompileCompressor(std::wstring& error)
     if (pipeline_state_)
         return true;
 
+    // QUALITY=1 is the repo's higher-quality preset, comparable to "normal" offline BC6 compression.
+    const std::string quality = std::to_string(std::clamp(bc6_quality_, 0, 1));
     const D3D_SHADER_MACRO macros[] {
-        { "QUALITY", "0" },
+        { "QUALITY", quality.c_str() },
         { nullptr, nullptr }
     };
     Microsoft::WRL::ComPtr<ID3DBlob> shader_blob;

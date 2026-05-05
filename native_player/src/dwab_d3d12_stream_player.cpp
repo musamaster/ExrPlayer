@@ -1,6 +1,7 @@
 #include "dwab_stream_protocol.h"
 
 #include <windows.h>
+#include <avrt.h>
 #include <mmsystem.h>
 #include <wrl/client.h>
 #include <d3d12.h>
@@ -10,7 +11,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cwctype>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -31,6 +34,15 @@ struct Options
     int fps = 60;
     bool launch_sidecar = true;
     std::wstring texture_format = L"bc6u";
+    int bc6_quality = 1;
+    std::filesystem::path present_log_path;
+    uint64_t run_frames = 0;
+    int warmup_ms = 12000;
+    bool update_title = true;
+    UINT sync_interval = 1;
+    bool software_pace = false;
+    bool wait_frame_latency = true;
+    std::filesystem::path sidecar_trace_log_path;
 };
 
 struct SharedView
@@ -137,6 +149,24 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--bc6u")
         {
             options.texture_format = L"bc6u";
+            options.bc6_quality = 1;
+        }
+        else if (arg == L"--bc6u-fast")
+        {
+            options.texture_format = L"bc6u";
+            options.bc6_quality = 0;
+        }
+        else if (arg == L"--bc6u-normal" || arg == L"--bc6u-high")
+        {
+            options.texture_format = L"bc6u";
+            options.bc6_quality = 1;
+        }
+        else if ((arg == L"--bc6u-quality" || arg == L"--bc6-quality") && i + 1 < argc)
+        {
+            options.texture_format = L"bc6u";
+            std::wstring value = argv[++i];
+            std::transform(value.begin(), value.end(), value.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+            options.bc6_quality = (value == L"fast" || value == L"0") ? 0 : 1;
         }
         else if (arg == L"--rgba16f")
         {
@@ -146,10 +176,46 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.texture_format = argv[++i];
         }
+        else if (arg == L"--present-log" && i + 1 < argc)
+        {
+            options.present_log_path = argv[++i];
+        }
+        else if ((arg == L"--sidecar-trace-log" || arg == L"--trace-log") && i + 1 < argc)
+        {
+            options.sidecar_trace_log_path = argv[++i];
+        }
+        else if (arg == L"--run-frames" && i + 1 < argc)
+        {
+            options.run_frames = std::max<int>(1, _wtoi(argv[++i]));
+        }
+        else if (arg == L"--warmup-ms" && i + 1 < argc)
+        {
+            options.warmup_ms = std::max<int>(0, _wtoi(argv[++i]));
+        }
+        else if (arg == L"--no-title")
+        {
+            options.update_title = false;
+        }
+        else if (arg == L"--present0")
+        {
+            options.sync_interval = 0;
+        }
+        else if (arg == L"--no-software-pace")
+        {
+            options.software_pace = false;
+        }
+        else if (arg == L"--software-pace")
+        {
+            options.software_pace = true;
+        }
+        else if (arg == L"--wait-frame-latency")
+        {
+            options.wait_frame_latency = true;
+        }
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--present-log path] [--sidecar-trace-log path] [--run-frames N] [--warmup-ms N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -173,7 +239,12 @@ bool LaunchSidecar(const Options& options, ProcessHandle& out_process, std::wstr
 {
     const std::filesystem::path sidecar = ExeDirectory() / L"dwab_d3d12_streamer.exe";
     std::wstring command = Quote(sidecar.wstring()) + L" " + Quote(options.folder.wstring()) +
-        L" --serve --format " + Quote(options.texture_format);
+        L" --serve --format " + Quote(options.texture_format) +
+        L" --prepare-workers 24 --prepare-slots 128 --prepare-ahead 640 --active-window 384";
+    if (options.texture_format == L"bc6u")
+        command += (std::clamp(options.bc6_quality, 0, 1) == 0) ? L" --bc6u-fast" : L" --bc6u-normal";
+    if (!options.sidecar_trace_log_path.empty())
+        command += L" --trace-log " + Quote(options.sidecar_trace_log_path.wstring());
 
     STARTUPINFOW startup {};
     startup.cb = sizeof(startup);
@@ -186,7 +257,7 @@ bool LaunchSidecar(const Options& options, ProcessHandle& out_process, std::wstr
             nullptr,
             nullptr,
             FALSE,
-            CREATE_NO_WINDOW,
+            CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
             nullptr,
             nullptr,
             &startup,
@@ -317,6 +388,7 @@ public:
     void Shutdown()
     {
         WaitForGpu();
+        frame_latency_waitable_ = nullptr;
         textures_.clear();
         for (auto& buffer : backbuffers_)
             buffer.Reset();
@@ -343,34 +415,37 @@ public:
             return true;
 
         WaitForGpu();
+        frame_latency_waitable_ = nullptr;
         for (auto& buffer : backbuffers_)
             buffer.Reset();
         rtv_heap_.Reset();
         std::fill(std::begin(frame_fence_values_), std::end(frame_fence_values_), 0);
 
-        HRESULT hr = swapchain_->ResizeBuffers(kBackBufferCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+        HRESULT hr = swapchain_->ResizeBuffers(
+            kBackBufferCount,
+            width,
+            height,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
         if (FAILED(hr))
         {
             error = HresultMessage(L"ResizeBuffers", hr);
             return false;
         }
+        swapchain_->SetMaximumFrameLatency(1);
+        frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
         backbuffer_width_ = width;
         backbuffer_height_ = height;
         return CreateRenderTargets(error);
     }
 
-    bool RenderTexture(const wchar_t* texture_name, uint32_t width, uint32_t height, std::wstring& error)
+    bool RenderTexture(uint32_t slot_index, const wchar_t* texture_name, uint32_t width, uint32_t height, UINT sync_interval, double& out_present_ms, std::wstring& error)
     {
+        out_present_ms = 0.0;
         ComPtr<ID3D12Resource> texture;
-        if (!OpenTexture(texture_name, texture, error))
+        D3D12_GPU_DESCRIPTOR_HANDLE srv {};
+        if (!EnsureTextureSrv(slot_index, texture_name, texture, srv, error))
             return false;
-
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv {};
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Format = texture->GetDesc().Format;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels = 1;
-        device_->CreateShaderResourceView(texture.Get(), &srv, srv_heap_->GetCPUDescriptorHandleForHeapStart());
 
         const UINT backbuffer_index = swapchain_->GetCurrentBackBufferIndex();
         WaitForFrame(backbuffer_index);
@@ -421,7 +496,7 @@ public:
         ID3D12DescriptorHeap* heaps[] = { srv_heap_.Get() };
         list_->SetDescriptorHeaps(1, heaps);
         list_->SetGraphicsRootSignature(root_signature_.Get());
-        list_->SetGraphicsRootDescriptorTable(0, srv_heap_->GetGPUDescriptorHandleForHeapStart());
+        list_->SetGraphicsRootDescriptorTable(0, srv);
         list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list_->DrawInstanced(3, 1, 0, 0);
 
@@ -437,7 +512,12 @@ public:
         }
         ID3D12CommandList* lists[] = { list_.Get() };
         queue_->ExecuteCommandLists(1, lists);
-        swapchain_->Present(1, 0);
+        LARGE_INTEGER before {};
+        LARGE_INTEGER after {};
+        QueryPerformanceCounter(&before);
+        swapchain_->Present(sync_interval, 0);
+        QueryPerformanceCounter(&after);
+        out_present_ms = TicksToMs(after.QuadPart - before.QuadPart);
         SignalFrame(backbuffer_index);
         return true;
     }
@@ -447,9 +527,23 @@ public:
         return device_ && swapchain_ && pipeline_;
     }
 
+    void WaitForFrameLatency()
+    {
+        if (frame_latency_waitable_)
+            WaitForSingleObjectEx(frame_latency_waitable_, 1000, TRUE);
+    }
+
 private:
+    double TicksToMs(int64_t ticks) const
+    {
+        return qpc_frequency_.QuadPart > 0
+            ? (static_cast<double>(ticks) * 1000.0) / static_cast<double>(qpc_frequency_.QuadPart)
+            : 0.0;
+    }
+
     bool CreateDevice(std::wstring& error)
     {
+        QueryPerformanceFrequency(&qpc_frequency_);
         HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(factory_.GetAddressOf()));
         if (FAILED(hr))
         {
@@ -507,6 +601,7 @@ private:
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = kBackBufferCount;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
         ComPtr<IDXGISwapChain1> swapchain1;
         HRESULT hr = factory_->CreateSwapChainForHwnd(queue_.Get(), hwnd_, &desc, nullptr, nullptr, swapchain1.GetAddressOf());
@@ -516,6 +611,8 @@ private:
             return false;
         }
         swapchain1.As(&swapchain_);
+        swapchain_->SetMaximumFrameLatency(1);
+        frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
         backbuffer_width_ = desc.Width;
         backbuffer_height_ = desc.Height;
         return true;
@@ -554,7 +651,7 @@ private:
 
         D3D12_DESCRIPTOR_HEAP_DESC srv_desc {};
         srv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        srv_desc.NumDescriptors = 1;
+        srv_desc.NumDescriptors = dwab_stream::kMaxSlots;
         srv_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         HRESULT hr = device_->CreateDescriptorHeap(&srv_desc, IID_PPV_ARGS(srv_heap_.GetAddressOf()));
         if (FAILED(hr))
@@ -562,6 +659,8 @@ private:
             error = HresultMessage(L"CreateDescriptorHeap(SRV)", hr);
             return false;
         }
+        srv_stride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        srv_names_.assign(dwab_stream::kMaxSlots, std::wstring());
 
         for (UINT i = 0; i < kBackBufferCount; ++i)
         {
@@ -741,6 +840,44 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         return true;
     }
 
+    bool EnsureTextureSrv(
+        uint32_t slot_index,
+        const wchar_t* texture_name,
+        ComPtr<ID3D12Resource>& out_texture,
+        D3D12_GPU_DESCRIPTOR_HANDLE& out_srv,
+        std::wstring& error)
+    {
+        if (slot_index >= dwab_stream::kMaxSlots)
+        {
+            error = L"Slot index exceeds descriptor heap.";
+            return false;
+        }
+
+        if (!OpenTexture(texture_name, out_texture, error))
+            return false;
+
+        if (slot_index >= srv_names_.size())
+            srv_names_.resize(dwab_stream::kMaxSlots);
+
+        if (srv_names_[slot_index] != texture_name)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc {};
+            srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv_desc.Format = out_texture->GetDesc().Format;
+            srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv_desc.Texture2D.MipLevels = 1;
+
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr += static_cast<SIZE_T>(slot_index) * srv_stride_;
+            device_->CreateShaderResourceView(out_texture.Get(), &srv_desc, cpu);
+            srv_names_[slot_index] = texture_name;
+        }
+
+        out_srv = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+        out_srv.ptr += static_cast<UINT64>(slot_index) * srv_stride_;
+        return true;
+    }
+
     D3D12_CPU_DESCRIPTOR_HANDLE RtvHandle(UINT index) const
     {
         D3D12_CPU_DESCRIPTOR_HANDLE handle = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
@@ -796,12 +933,121 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     ComPtr<ID3D12Fence> fence_;
     ComPtr<ID3D12Resource> backbuffers_[kBackBufferCount];
     std::map<std::wstring, ComPtr<ID3D12Resource>> textures_;
+    std::vector<std::wstring> srv_names_;
     UINT rtv_stride_ = 0;
+    UINT srv_stride_ = 0;
     UINT backbuffer_width_ = 0;
     UINT backbuffer_height_ = 0;
     uint64_t fence_value_ = 0;
     uint64_t frame_fence_values_[kBackBufferCount] {};
     HANDLE fence_event_ = nullptr;
+    HANDLE frame_latency_waitable_ = nullptr;
+    LARGE_INTEGER qpc_frequency_ {};
+};
+
+struct PresentSample
+{
+    uint32_t frame = 0;
+    double present_ms = 0.0;
+    double frame_ms = 0.0;
+    uint32_t miss = 0;
+    uint32_t resident = 0;
+    uint64_t uploads = 0;
+    uint64_t prepares = 0;
+    double prepare_ms = 0.0;
+    double upload_ms = 0.0;
+    double wait_latency_ms = 0.0;
+    double lookup_ms = 0.0;
+    double render_ms = 0.0;
+};
+
+struct PresentStats
+{
+    LARGE_INTEGER frequency {};
+    LARGE_INTEGER last_frame {};
+    uint64_t frames = 0;
+    uint64_t slow_frames = 0;
+    uint64_t missed_frames = 0;
+    uint64_t samples_written = 0;
+    double measured_fps = 0.0;
+    double max_frame_ms = 0.0;
+    double last_present_ms = 0.0;
+    std::vector<PresentSample> samples;
+
+    void Initialize(bool keep_samples)
+    {
+        QueryPerformanceFrequency(&frequency);
+        QueryPerformanceCounter(&last_frame);
+        frames = 0;
+        slow_frames = 0;
+        missed_frames = 0;
+        samples_written = 0;
+        measured_fps = 0.0;
+        max_frame_ms = 0.0;
+        last_present_ms = 0.0;
+        samples.clear();
+        if (keep_samples)
+            samples.reserve(24000);
+    }
+
+    void ResetClock()
+    {
+        QueryPerformanceCounter(&last_frame);
+    }
+
+    double TicksToMs(int64_t ticks) const
+    {
+        return frequency.QuadPart > 0
+            ? (static_cast<double>(ticks) * 1000.0) / static_cast<double>(frequency.QuadPart)
+            : 0.0;
+    }
+
+    void Record(
+        int frame,
+        bool presented,
+        double present_ms,
+        double target_ms,
+        const dwab_stream::SharedState* stream,
+        double wait_latency_ms,
+        double lookup_ms,
+        double render_ms)
+    {
+        LARGE_INTEGER now {};
+        QueryPerformanceCounter(&now);
+        const double frame_ms = TicksToMs(now.QuadPart - last_frame.QuadPart);
+        last_frame = now;
+        if (presented)
+        {
+            ++frames;
+            last_present_ms = present_ms;
+            max_frame_ms = std::max(max_frame_ms, frame_ms);
+            if (frame_ms > target_ms + 1.0)
+                ++slow_frames;
+            measured_fps = frame_ms > 0.0 ? 1000.0 / frame_ms : 0.0;
+        }
+        else
+        {
+            ++missed_frames;
+        }
+
+        if (!samples.empty() || samples.capacity() > 0)
+        {
+            samples.push_back(PresentSample {
+                static_cast<uint32_t>(std::max(0, frame)),
+                present_ms,
+                frame_ms,
+                presented ? 0u : 1u,
+                stream ? static_cast<uint32_t>(std::max<int32_t>(0, stream->resident_count)) : 0u,
+                stream ? stream->uploads : 0u,
+                stream ? stream->prepares : 0u,
+                stream ? stream->last_prepare_ms : 0.0,
+                stream ? stream->last_upload_ms : 0.0,
+                wait_latency_ms,
+                lookup_ms,
+                render_ms
+            });
+        }
+    }
 };
 
 struct App
@@ -814,52 +1060,166 @@ struct App
     int current_frame = 0;
     bool playing = true;
     bool quit = false;
-    int presented = 0;
     int misses = 0;
     int underruns = 0;
-    std::chrono::steady_clock::time_point fps_started = std::chrono::steady_clock::now();
-    double measured_fps = 0.0;
+    std::vector<int> frame_to_slot;
+    std::vector<uint64_t> frame_to_serial;
+    PresentStats present_stats;
+    uint32_t protected_slot_cursor = 0;
+    double last_wait_latency_ms = 0.0;
 };
 
 App* g_app = nullptr;
+
+void RebuildFrameSlotCache()
+{
+    if (!g_app)
+        return;
+
+    const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
+    if (g_app->frame_to_slot.size() != static_cast<size_t>(total))
+    {
+        g_app->frame_to_slot.assign(total, -1);
+        g_app->frame_to_serial.assign(total, 0);
+    }
+    else
+    {
+        std::fill(g_app->frame_to_slot.begin(), g_app->frame_to_slot.end(), -1);
+        std::fill(g_app->frame_to_serial.begin(), g_app->frame_to_serial.end(), 0);
+    }
+
+    const uint32_t slot_count = std::min<uint32_t>(g_app->snapshot.slot_count, dwab_stream::kMaxSlots);
+    for (uint32_t i = 0; i < slot_count; ++i)
+    {
+        const auto& slot = g_app->snapshot.slots[i];
+        if (!slot.ready || slot.frame_index < 0 || slot.frame_index >= total || !slot.shared_texture_name[0])
+            continue;
+        g_app->frame_to_slot[static_cast<size_t>(slot.frame_index)] = static_cast<int>(i);
+        g_app->frame_to_serial[static_cast<size_t>(slot.frame_index)] = slot.upload_serial;
+    }
+}
+
+int CachedReadySlot(int frame)
+{
+    if (!g_app)
+        return -1;
+    const int total = static_cast<int>(g_app->frame_to_slot.size());
+    if (frame < 0 || frame >= total)
+        return -1;
+
+    const int slot_index = g_app->frame_to_slot[static_cast<size_t>(frame)];
+    if (slot_index < 0 || slot_index >= static_cast<int>(std::min<uint32_t>(g_app->snapshot.slot_count, dwab_stream::kMaxSlots)))
+        return -1;
+
+    const auto& slot = g_app->snapshot.slots[slot_index];
+    if (!slot.ready || slot.frame_index != frame || slot.upload_serial != g_app->frame_to_serial[static_cast<size_t>(frame)] || !slot.shared_texture_name[0])
+        return -1;
+    return slot_index;
+}
+
+bool ReadLiveReadySlot(int slot_index, int frame, dwab_stream::SlotState& out_slot)
+{
+    if (!g_app || !g_app->stream.shared || slot_index < 0)
+        return false;
+    const auto* shared = g_app->stream.shared;
+    const uint32_t slot_count = std::min<uint32_t>(shared->slot_count, dwab_stream::kMaxSlots);
+    if (slot_index >= static_cast<int>(slot_count))
+        return false;
+
+    const uint64_t before = shared->present_serial;
+    if ((before & 1ull) != 0)
+        return false;
+
+    const auto* live_slot = &shared->slots[slot_index];
+    dwab_stream::SlotState slot = *live_slot;
+    MemoryBarrier();
+    const uint64_t after = shared->present_serial;
+    if (before != after || (after & 1ull) != 0)
+        return false;
+
+    if (!slot.ready || slot.frame_index != frame || !slot.shared_texture_name[0])
+        return false;
+    out_slot = slot;
+    return true;
+}
+
+bool RefreshSnapshotAndCache(int timeout_ms)
+{
+    if (!g_app || !g_app->stream.shared)
+        return false;
+    if (!ReadStableSnapshot(g_app->stream.shared, g_app->snapshot, timeout_ms))
+        return false;
+    RebuildFrameSlotCache();
+    return true;
+}
+
+void ProtectSlotForPlayback(int slot)
+{
+    if (!g_app || !g_app->stream.shared || slot < 0)
+        return;
+    const uint32_t index = g_app->protected_slot_cursor++ % dwab_stream::kProtectedSlots;
+    g_app->stream.shared->protected_slots[index] = slot;
+    MemoryBarrier();
+}
 
 bool RenderFrame(int frame)
 {
     if (!g_app || !g_app->stream.shared)
         return false;
 
+    LARGE_INTEGER lookup_started {};
+    LARGE_INTEGER render_started {};
+    LARGE_INTEGER render_finished {};
+    QueryPerformanceCounter(&lookup_started);
     RequestFrame(*g_app->stream.shared, frame);
-    ReadStableSnapshot(g_app->stream.shared, g_app->snapshot, 100);
-    const int slot = FindReadySlot(g_app->snapshot, frame);
+    int slot = CachedReadySlot(frame);
+    dwab_stream::SlotState slot_state {};
+    if (slot >= 0 && !ReadLiveReadySlot(slot, frame, slot_state))
+        slot = -1;
+    if (slot < 0)
+    {
+        RefreshSnapshotAndCache(0);
+        slot = CachedReadySlot(frame);
+        if (slot >= 0 && !ReadLiveReadySlot(slot, frame, slot_state))
+            slot = -1;
+    }
     if (slot < 0)
     {
         ++g_app->misses;
+        LARGE_INTEGER miss_time {};
+        QueryPerformanceCounter(&miss_time);
+        const double lookup_ms = g_app->present_stats.TicksToMs(miss_time.QuadPart - lookup_started.QuadPart);
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, 0.0);
         return false;
     }
 
     std::wstring error;
-    const auto& slot_state = g_app->snapshot.slots[slot];
+    double present_ms = 0.0;
+    ProtectSlotForPlayback(slot);
+    QueryPerformanceCounter(&render_started);
     if (!g_app->renderer.RenderTexture(
+            static_cast<uint32_t>(slot),
             slot_state.shared_texture_name,
             g_app->snapshot.width,
             g_app->snapshot.height,
+            g_app->options.sync_interval,
+            present_ms,
             error))
     {
         ++g_app->misses;
+        QueryPerformanceCounter(&render_finished);
+        const double lookup_ms = g_app->present_stats.TicksToMs(render_started.QuadPart - lookup_started.QuadPart);
+        const double render_ms = g_app->present_stats.TicksToMs(render_finished.QuadPart - render_started.QuadPart);
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms);
         std::wcerr << L"render failed frame=" << frame << L": " << error << L"\n";
         return false;
     }
 
+    QueryPerformanceCounter(&render_finished);
+    const double lookup_ms = g_app->present_stats.TicksToMs(render_started.QuadPart - lookup_started.QuadPart);
+    const double render_ms = g_app->present_stats.TicksToMs(render_finished.QuadPart - render_started.QuadPart);
     g_app->current_frame = frame;
-    ++g_app->presented;
-    const auto now = std::chrono::steady_clock::now();
-    const double elapsed = std::chrono::duration<double>(now - g_app->fps_started).count();
-    if (elapsed >= 0.5)
-    {
-        g_app->measured_fps = static_cast<double>(g_app->presented) / elapsed;
-        g_app->presented = 0;
-        g_app->fps_started = now;
-    }
+    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms);
     return true;
 }
 
@@ -877,12 +1237,42 @@ void UpdateTitle(HWND hwnd)
     std::wstringstream title;
     title << L"D3D12 Sidecar Minimal Player  frame " << g_app->current_frame
           << L"  " << (g_app->playing ? L"playing" : L"paused")
-          << L"  fps " << static_cast<int>(g_app->measured_fps + 0.5)
+          << L"  fps " << static_cast<int>(g_app->present_stats.measured_fps + 0.5)
+          << L"  pdrops " << g_app->present_stats.slow_frames
+          << L"  max " << static_cast<int>(g_app->present_stats.max_frame_ms + 0.5) << L"ms"
           << L"  fmt " << TextureFormatName(g_app->snapshot.texture_format)
           << L"  resident " << g_app->snapshot.resident_count << L"/" << g_app->snapshot.active_window
           << L"  misses " << g_app->misses
           << L"  underruns " << g_app->underruns;
     SetWindowTextW(hwnd, title.str().c_str());
+}
+
+void WritePresentLog()
+{
+    if (!g_app || g_app->options.present_log_path.empty())
+        return;
+
+    std::ofstream log(g_app->options.present_log_path, std::ios::binary);
+    if (!log)
+        return;
+    log << "sample,frame,presentMs,frameMs,miss,resident,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs\n";
+    for (size_t i = 0; i < g_app->present_stats.samples.size(); ++i)
+    {
+        const auto& sample = g_app->present_stats.samples[i];
+        log << i << ','
+            << sample.frame << ','
+            << sample.present_ms << ','
+            << sample.frame_ms << ','
+            << sample.miss << ','
+            << sample.resident << ','
+            << sample.uploads << ','
+            << sample.prepares << ','
+            << sample.prepare_ms << ','
+            << sample.upload_ms << ','
+            << sample.wait_latency_ms << ','
+            << sample.lookup_ms << ','
+            << sample.render_ms << '\n';
+    }
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -941,11 +1331,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 int wmain(int argc, wchar_t** argv)
 {
     timeBeginPeriod(1);
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    DWORD avrt_task_index = 0;
+    HANDLE avrt_handle = AvSetMmThreadCharacteristicsW(L"Playback", &avrt_task_index);
+    if (avrt_handle)
+        AvSetMmThreadPriority(avrt_handle, AVRT_PRIORITY_HIGH);
 
     App app;
     g_app = &app;
     if (!ParseOptions(argc, argv, app.options))
         return 1;
+    app.present_stats.Initialize(!app.options.present_log_path.empty());
 
     std::wstring error;
     if (app.options.launch_sidecar)
@@ -968,14 +1365,15 @@ int wmain(int argc, wchar_t** argv)
     RequestFrame(*app.stream.shared, 0);
     const auto warmup_started = std::chrono::steady_clock::now();
     while (std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now() - warmup_started).count() < 5000)
+               std::chrono::steady_clock::now() - warmup_started).count() < app.options.warmup_ms)
     {
-        ReadStableSnapshot(app.stream.shared, app.snapshot, 100);
-        const int warmup_target = std::min<int>(300, std::max<int>(1, app.snapshot.active_window));
+        RefreshSnapshotAndCache(100);
+        const int warmup_target = std::max<int>(1, app.snapshot.active_window);
         if (CountContiguousReady(app.snapshot, 0, warmup_target) >= warmup_target)
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
+    RefreshSnapshotAndCache(1000);
 
     WNDCLASSW wc {};
     wc.lpfnWndProc = WndProc;
@@ -1010,8 +1408,11 @@ int wmain(int argc, wchar_t** argv)
     }
 
     RenderCurrentFrame();
-    auto next_tick = std::chrono::steady_clock::now();
+    app.present_stats.Initialize(!app.options.present_log_path.empty());
     auto next_title = std::chrono::steady_clock::now();
+    auto next_snapshot = std::chrono::steady_clock::now();
+    const auto frame_duration = std::chrono::microseconds(1000000 / std::max(1, app.options.fps));
+    auto next_present_time = std::chrono::steady_clock::now();
 
     MSG msg {};
     while (!app.quit)
@@ -1023,38 +1424,82 @@ int wmain(int argc, wchar_t** argv)
         }
 
         const auto now = std::chrono::steady_clock::now();
-        if (app.playing && now >= next_tick)
+        if (now >= next_snapshot)
+        {
+            RefreshSnapshotAndCache(0);
+            next_snapshot = now + (app.playing ? std::chrono::milliseconds(2000) : std::chrono::milliseconds(100));
+        }
+
+        if (app.playing)
         {
             const int total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
             const int next_frame = WrapFrame(app.current_frame + 1, total);
+            if (CachedReadySlot(next_frame) < 0)
+                RefreshSnapshotAndCache(0);
             RequestFrame(*app.stream.shared, next_frame);
-            ReadStableSnapshot(app.stream.shared, app.snapshot, 10);
-            if (FindReadySlot(app.snapshot, next_frame) >= 0)
-                RenderFrame(next_frame);
+            if (app.options.software_pace)
+            {
+                auto pace_now = std::chrono::steady_clock::now();
+                if (pace_now < next_present_time)
+                {
+                    const auto remaining = next_present_time - pace_now;
+                    if (remaining > std::chrono::milliseconds(2))
+                        std::this_thread::sleep_for(remaining - std::chrono::milliseconds(1));
+                    while (std::chrono::steady_clock::now() < next_present_time)
+                        Sleep(0);
+                }
+            }
+            else if (app.options.wait_frame_latency)
+            {
+                LARGE_INTEGER wait_started {};
+                LARGE_INTEGER wait_finished {};
+                QueryPerformanceCounter(&wait_started);
+                app.renderer.WaitForFrameLatency();
+                QueryPerformanceCounter(&wait_finished);
+                app.last_wait_latency_ms = app.present_stats.TicksToMs(wait_finished.QuadPart - wait_started.QuadPart);
+            }
             else
             {
-                ++app.misses;
-                ++app.underruns;
+                app.last_wait_latency_ms = 0.0;
             }
-            next_tick += std::chrono::microseconds(1000000 / std::max(1, app.options.fps));
-            if (std::chrono::steady_clock::now() > next_tick + std::chrono::milliseconds(250))
-                next_tick = std::chrono::steady_clock::now();
+            const auto frame_start_time = std::chrono::steady_clock::now();
+            if (!RenderFrame(next_frame))
+            {
+                ++app.underruns;
+                Sleep(1);
+            }
+            if (app.options.software_pace)
+            {
+                next_present_time = frame_start_time + frame_duration;
+                if (std::chrono::steady_clock::now() > next_present_time + std::chrono::milliseconds(100))
+                    next_present_time = std::chrono::steady_clock::now();
+            }
         }
         else
         {
+            next_present_time = std::chrono::steady_clock::now() + frame_duration;
             Sleep(0);
         }
 
-        if (now >= next_title)
+        if (app.options.run_frames > 0 && app.present_stats.frames >= app.options.run_frames)
+        {
+            app.quit = true;
+            break;
+        }
+
+        if (app.options.update_title && now >= next_title)
         {
             UpdateTitle(hwnd);
-            next_title = now + std::chrono::milliseconds(250);
+            next_title = now + std::chrono::seconds(1);
         }
     }
 
+    WritePresentLog();
     app.renderer.Shutdown();
     if (app.sidecar.process)
         TerminateProcess(app.sidecar.process, 0);
+    if (avrt_handle)
+        AvRevertMmThreadCharacteristics(avrt_handle);
     timeEndPeriod(1);
     return 0;
 }

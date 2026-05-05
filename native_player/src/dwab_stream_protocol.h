@@ -6,7 +6,8 @@ namespace dwab_stream
 {
 constexpr uint32_t kMagic = 0x42574144; // DWAB
 constexpr uint32_t kVersion = 1;
-constexpr uint32_t kMaxSlots = 512;
+constexpr uint32_t kMaxSlots = 1024;
+constexpr uint32_t kProtectedSlots = 4;
 constexpr uint32_t kMaxPathChars = 520;
 constexpr uint32_t kMaxNameChars = 64;
 
@@ -67,6 +68,7 @@ struct SharedState
     uint64_t request_serial = 0;
     uint32_t texture_format = static_cast<uint32_t>(TextureFormat::Unknown);
     uint32_t compression_flags = 0;
+    int32_t protected_slots[kProtectedSlots] = { -1, -1, -1, -1 };
 
     double last_prepare_ms = 0.0;
     double last_upload_ms = 0.0;

@@ -6,7 +6,8 @@ namespace DwabStreamProtocol
 {
 constexpr uint32 Magic = 0x42574144;
 constexpr uint32 Version = 1;
-constexpr uint32 MaxSlots = 512;
+constexpr uint32 MaxSlots = 1024;
+constexpr uint32 ProtectedSlots = 4;
 constexpr uint32 MaxPathChars = 520;
 constexpr uint32 MaxNameChars = 64;
 
@@ -67,6 +68,7 @@ struct FSharedState
 	uint64 RequestSerial = 0;
 	uint32 TextureFormat = static_cast<uint32>(ETextureFormat::Unknown);
 	uint32 CompressionFlags = 0;
+	int32 ProtectedSlotsForPlayback[ProtectedSlots] = { -1, -1, -1, -1 };
 
 	double LastPrepareMs = 0.0;
 	double LastUploadMs = 0.0;

@@ -49,7 +49,7 @@ struct Options
     int prepare_workers = 4;
     int prepare_slots = 128;
     int prepare_ahead = 1024;
-    int active_window = 384;
+    int active_window = 1532;
     int chunk_threads = 12;
 };
 
@@ -122,10 +122,16 @@ std::wstring SafeStreamLeaf(std::wstring text)
 
 std::wstring MakeUniqueLaunchStreamName(const std::wstring& leaf)
 {
-    return L"Local\\DwabStreamD3D12_v2_" +
-        SafeStreamLeaf(leaf) +
+    std::wstring safe_leaf = SafeStreamLeaf(leaf);
+    if (safe_leaf.size() > 8)
+        safe_leaf.resize(8);
+
+    // Keep this deliberately short: shared texture names are copied through a
+    // fixed-size protocol buffer, so long session names can truncate slot names.
+    return L"Local\\DWAB_" +
+        safe_leaf +
         L"_" + std::to_wstring(GetCurrentProcessId()) +
-        L"_" + std::to_wstring(GetTickCount64());
+        L"_" + std::to_wstring(GetTickCount64() & 0xffffffull);
 }
 
 D3D12_RESOURCE_BARRIER Transition(
@@ -428,7 +434,7 @@ int AdaptiveWarmupTarget(
             total,
             std::max<int>(static_cast<int>(shared.active_window), static_cast<int>(shared.slot_count) - 4)));
 
-    const int minimum = std::min<int>(full_runway, kWarmupMinimumFrames);
+    const int minimum = full_runway;
     if (fill_fps <= static_cast<double>(playback_fps))
         return full_runway;
 

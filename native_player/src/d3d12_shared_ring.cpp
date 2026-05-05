@@ -1,5 +1,6 @@
 #include "d3d12_shared_ring.h"
 #include "cuda_tonemap.h"
+#include "dwab_stream_protocol.h"
 
 #include <algorithm>
 #include <chrono>
@@ -65,6 +66,19 @@ std::wstring LeafStreamName(const std::wstring& stream_name)
 {
     const size_t slash = stream_name.find_last_of(L"\\/");
     return SafeName(slash == std::wstring::npos ? stream_name : stream_name.substr(slash + 1));
+}
+
+bool ValidateProtocolNameLength(const std::wstring& name, std::wstring& error)
+{
+    if (name.size() < dwab_stream::kMaxNameChars)
+        return true;
+
+    std::wstringstream ss;
+    ss << L"Shared texture name is too long for protocol buffer: length="
+       << name.size() << L" capacity=" << (dwab_stream::kMaxNameChars - 1)
+       << L" name=" << name;
+    error = ss.str();
+    return false;
 }
 
 SECURITY_ATTRIBUTES MakeSharedSecurityAttributes(SECURITY_DESCRIPTOR& sd)
@@ -153,7 +167,11 @@ bool D3D12SharedTextureRing::Initialize(
 
     slots_.resize(slot_count);
     for (size_t i = 0; i < slots_.size(); ++i)
+    {
         slots_[i].info.shared_name = L"Local\\DwabTexture_" + LeafStreamName(stream_name_) + L"_" + std::to_wstring(i);
+        if (!ValidateProtocolNameLength(slots_[i].info.shared_name, error))
+            return false;
+    }
     return true;
 }
 
@@ -522,6 +540,8 @@ bool D3D12SharedTextureRing::CreateSlot(size_t slot_index, Slot& slot, const std
     slot.allocation_size = allocation.SizeInBytes;
     if (slot.info.shared_name.empty())
         slot.info.shared_name = L"Local\\DwabTexture_" + LeafStreamName(stream_name) + L"_" + std::to_wstring(slot_index);
+    if (!ValidateProtocolNameLength(slot.info.shared_name, error))
+        return false;
 
     SECURITY_DESCRIPTOR sd {};
     SECURITY_ATTRIBUTES sa = MakeSharedSecurityAttributes(sd);

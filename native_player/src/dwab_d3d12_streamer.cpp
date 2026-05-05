@@ -25,7 +25,7 @@ namespace
 enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4 };
 constexpr int kReservedSlot = -2;
 constexpr int kRingSlots = 1536;
-constexpr int kDefaultActiveWindowSlots = 384;
+constexpr int kDefaultActiveWindowSlots = kRingSlots - 4;
 constexpr int kDefaultPrepareSlots = 128;
 constexpr int kDefaultPrepareAheadFrames = 1024;
 constexpr int kDefaultPrepareWorkers = 4;
@@ -733,9 +733,6 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
-    const unsigned int hw_threads = std::max(1u, std::thread::hardware_concurrency());
-    if (g.prepare_workers == kDefaultPrepareWorkers)
-        g.prepare_workers = std::clamp<int>(static_cast<int>(hw_threads + hw_threads / 2), 24, kDefaultPrepareWorkers);
     g.prepare_slots = std::max(g.prepare_slots, g.prepare_workers * 4);
 
     std::wcerr << L"dwab d3d12 streamer starting folder=" << folder.wstring()

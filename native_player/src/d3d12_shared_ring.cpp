@@ -726,6 +726,9 @@ bool D3D12SharedTextureRing::UploadPreparedCudaToSlot(
     constants.texture_size_rcp[0] = 1.0f / static_cast<float>(std::max(1, width_));
     constants.texture_size_rcp[1] = 1.0f / static_cast<float>(std::max(1, height_));
     constants.texel_scale = 1.0f;
+    // Keep EXR -> BC6U as raw linear data. The compressor shader does not use
+    // exposure/gamma/view-transform constants; display transforms live only in
+    // the viewer pixel shader.
     constants.exposure = 1.0f;
     std::memcpy(mapped_constants_, &constants, sizeof(constants));
 

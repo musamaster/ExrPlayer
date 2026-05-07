@@ -1,4 +1,5 @@
 #include "dwab_stream_protocol.h"
+#include "dwab_stream_sizing.h"
 
 #include <windows.h>
 #include <avrt.h>
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
@@ -30,8 +32,12 @@ constexpr uint32_t kMaxBackBufferCount = 8;
 constexpr uint32_t kDefaultBackBufferCount = 8;
 constexpr UINT kDefaultSwapchainFrameLatency = 2;
 constexpr UINT kSwapchainFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-constexpr double kWarmupSafetySeconds = 12.0;
-constexpr int kWarmupMinimumFrames = 240;
+
+enum class DisplayTransform
+{
+    Linear = 0,
+    OcioAces13Rec709 = 1
+};
 
 struct Options
 {
@@ -43,7 +49,7 @@ struct Options
     int bc6_quality = 1;
     std::filesystem::path present_log_path;
     uint64_t run_frames = 0;
-    int warmup_ms = 30000;
+    int warmup_ms = -1;
     bool update_title = false;
     UINT sync_interval = 1;
     bool software_pace = false;
@@ -57,11 +63,12 @@ struct Options
     std::filesystem::path sidecar_trace_log_path;
     int prepare_workers = 4;
     int prepare_slots = 128;
-    int prepare_ahead = 1024;
-    int active_window = 756;
+    int prepare_ahead = 0;
+    int active_window = 0;
     int chunk_threads = 12;
-    int producer_runway = 600;
+    int producer_runway = -1;
     bool dxgi_stats = false;
+    DisplayTransform display_transform = DisplayTransform::Linear;
 };
 
 struct SharedView
@@ -129,6 +136,42 @@ std::wstring SafeStreamLeaf(std::wstring text)
             ch = L'_';
     }
     return text.empty() ? L"default" : text;
+}
+
+std::wstring LowerCopy(std::wstring text)
+{
+    std::transform(text.begin(), text.end(), text.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    return text;
+}
+
+bool ParseDisplayTransform(const std::wstring& raw, DisplayTransform& out_transform)
+{
+    const std::wstring value = LowerCopy(raw);
+    if (value == L"linear" || value == L"none" || value == L"off" || value == L"raw")
+    {
+        out_transform = DisplayTransform::Linear;
+        return true;
+    }
+    if (value == L"ocio13-rec709" || value == L"ocio-aces13-rec709" ||
+        value == L"aces13-rec709" || value == L"aces1.3-rec709" ||
+        value == L"aces-1.3-rec709" || value == L"rec709")
+    {
+        out_transform = DisplayTransform::OcioAces13Rec709;
+        return true;
+    }
+    return false;
+}
+
+const wchar_t* DisplayTransformName(DisplayTransform transform)
+{
+    switch (transform)
+    {
+    case DisplayTransform::OcioAces13Rec709:
+        return L"OCIO ACES 1.3 Rec.709";
+    case DisplayTransform::Linear:
+    default:
+        return L"Linear";
+    }
 }
 
 std::wstring MakeUniqueLaunchStreamName(const std::wstring& leaf)
@@ -235,6 +278,22 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.texture_format = argv[++i];
         }
+        else if ((arg == L"--display-transform" || arg == L"--view-transform" || arg == L"--ocio") && i + 1 < argc)
+        {
+            if (!ParseDisplayTransform(argv[++i], options.display_transform))
+            {
+                std::wcerr << L"Unknown display transform. Use linear or ocio13-rec709.\n";
+                return false;
+            }
+        }
+        else if (arg == L"--ocio13-rec709" || arg == L"--aces13-rec709")
+        {
+            options.display_transform = DisplayTransform::OcioAces13Rec709;
+        }
+        else if (arg == L"--linear-display" || arg == L"--no-display-transform")
+        {
+            options.display_transform = DisplayTransform::Linear;
+        }
         else if (arg == L"--present-log" && i + 1 < argc)
         {
             options.present_log_path = argv[++i];
@@ -253,11 +312,11 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         }
         else if (arg == L"--prepare-ahead" && i + 1 < argc)
         {
-            options.prepare_ahead = std::clamp(_wtoi(argv[++i]), 1, 4096);
+            options.prepare_ahead = std::clamp(_wtoi(argv[++i]), 0, 4096);
         }
         else if (arg == L"--active-window" && i + 1 < argc)
         {
-            options.active_window = std::clamp(_wtoi(argv[++i]), 1, static_cast<int>(dwab_stream::kMaxSlots) - 4);
+            options.active_window = std::clamp(_wtoi(argv[++i]), 0, static_cast<int>(dwab_stream::kMaxSlots) - 4);
         }
         else if (arg == L"--producer-runway" && i + 1 < argc)
         {
@@ -273,7 +332,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         }
         else if (arg == L"--warmup-ms" && i + 1 < argc)
         {
-            options.warmup_ms = std::max<int>(0, _wtoi(argv[++i]));
+            options.warmup_ms = std::max<int>(-1, _wtoi(argv[++i]));
         }
         else if (arg == L"--no-title")
         {
@@ -331,7 +390,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-rec709] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -498,23 +557,61 @@ int CountContiguousReady(const dwab_stream::SharedState& shared, int start_frame
 
 int AdaptiveWarmupTarget(
     const dwab_stream::SharedState& shared,
-    double fill_fps,
     int playback_fps)
 {
     const int total = std::max<int>(1, static_cast<int>(shared.frame_count));
-    const int full_runway = std::max<int>(
+    const int active_window = std::max<int>(
         1,
         std::min<int>(
             total,
             std::max<int>(1, static_cast<int>(shared.active_window))));
+    const dwab_stream::TextureFormat format =
+        shared.texture_format == static_cast<uint32_t>(dwab_stream::TextureFormat::Rgba16Float)
+            ? dwab_stream::TextureFormat::Rgba16Float
+            : dwab_stream::TextureFormat::Bc6u;
+    return dwab_stream_sizing::MakePlaybackSizing(
+        total,
+        static_cast<int>(shared.width),
+        static_cast<int>(shared.height),
+        format,
+        playback_fps,
+        active_window).warmup_frames;
+}
 
-    const int minimum = full_runway;
-    if (fill_fps <= static_cast<double>(playback_fps))
-        return full_runway;
+int AutoProducerRunway(const dwab_stream::SharedState& shared, int playback_fps)
+{
+    const int total = std::max<int>(1, static_cast<int>(shared.frame_count));
+    const int active_window = std::max<int>(
+        1,
+        std::min<int>(
+            total,
+            std::max<int>(1, static_cast<int>(shared.active_window))));
+    const dwab_stream::TextureFormat format =
+        shared.texture_format == static_cast<uint32_t>(dwab_stream::TextureFormat::Rgba16Float)
+            ? dwab_stream::TextureFormat::Rgba16Float
+            : dwab_stream::TextureFormat::Bc6u;
+    return dwab_stream_sizing::MakePlaybackSizing(
+        total,
+        static_cast<int>(shared.width),
+        static_cast<int>(shared.height),
+        format,
+        playback_fps,
+        active_window).producer_runway_frames;
+}
 
-    const double deficit_fps = fill_fps - static_cast<double>(playback_fps);
-    const int adaptive = minimum + static_cast<int>(std::ceil(deficit_fps * kWarmupSafetySeconds));
-    return std::clamp(adaptive, minimum, full_runway);
+int AutoWarmupTimeoutMs(const dwab_stream::SharedState& shared, int warmup_target, int playback_fps)
+{
+    const dwab_stream::TextureFormat format =
+        shared.texture_format == static_cast<uint32_t>(dwab_stream::TextureFormat::Rgba16Float)
+            ? dwab_stream::TextureFormat::Rgba16Float
+            : dwab_stream::TextureFormat::Bc6u;
+    const double process_ms = dwab_stream_sizing::EstimateProcessMs(
+        static_cast<int>(shared.width),
+        static_cast<int>(shared.height),
+        format);
+    const double target_ms = 1000.0 / static_cast<double>(std::max(1, playback_fps));
+    const double expected_ms = static_cast<double>(std::max(1, warmup_target)) * std::max(process_ms, target_ms);
+    return std::clamp(static_cast<int>(std::ceil(expected_ms * 1.75)), 8000, 90000);
 }
 
 const wchar_t* TextureFormatName(uint32_t format)
@@ -551,6 +648,7 @@ public:
         UINT frame_latency,
         UINT present_duration,
         bool exclusive_fullscreen,
+        DisplayTransform display_transform,
         std::wstring& error)
     {
         hwnd_ = hwnd;
@@ -558,6 +656,7 @@ public:
         frame_latency_ = std::clamp<UINT>(frame_latency, 1, backbuffer_count_);
         present_duration_ = present_duration;
         exclusive_fullscreen_ = exclusive_fullscreen;
+        display_transform_ = display_transform;
         if (!CreateDevice(error)) return false;
         if (!CreateSwapChain(error)) return false;
         if (!CreateTargets(error)) return false;
@@ -1115,7 +1214,58 @@ SamplerState frame_sampler : register(s0);
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
     float4 c = frame_tex.Sample(frame_sampler, uv);
-    return float4(saturate(c.rgb), 1.0);
+    // Raw viewport path: no color transform before the swapchain. SDR UNORM
+    // scanout will still clamp display output, but cached BC6U data is untouched.
+    return float4(c.rgb, 1.0);
+}
+)";
+
+        constexpr const char* ocio_aces13_rec709_pixel_shader = R"(
+Texture2D<float4> frame_tex : register(t0);
+SamplerState frame_sampler : register(s0);
+
+float3 AcesCgToLinearRec709(float3 acescg)
+{
+    return float3(
+        dot(float3( 1.70505, -0.62179, -0.08326), acescg),
+        dot(float3(-0.13026,  1.14080, -0.01055), acescg),
+        dot(float3(-0.02400, -0.12897,  1.15297), acescg));
+}
+
+float3 AcesFit(float3 color)
+{
+    color = max(color, float3(0.0, 0.0, 0.0));
+    const float3x3 aces_input = {
+        0.59719, 0.35458, 0.04823,
+        0.07600, 0.90834, 0.01566,
+        0.02840, 0.13383, 0.83777
+    };
+    const float3x3 aces_output = {
+         1.60475, -0.53108, -0.07367,
+        -0.10208,  1.10813, -0.00605,
+        -0.00327, -0.07276,  1.07602
+    };
+    color = mul(aces_input, color);
+    float3 a = color * (color + 0.0245786) - 0.000090537;
+    float3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
+    color = a / b;
+    return saturate(mul(aces_output, color));
+}
+
+float3 LinearToDisplayRec709(float3 linear_rgb)
+{
+    linear_rgb = saturate(linear_rgb);
+    float3 low = linear_rgb * 4.5;
+    float3 high = 1.099 * pow(linear_rgb, 0.45) - 0.099;
+    return lerp(low, high, step(0.018, linear_rgb));
+}
+
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 sample = frame_tex.Sample(frame_sampler, uv);
+    float3 linear_rec709 = AcesCgToLinearRec709(sample.rgb);
+    float3 display_rgb = AcesFit(linear_rec709);
+    return float4(LinearToDisplayRec709(display_rgb), 1.0);
 }
 )";
 
@@ -1128,7 +1278,11 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             error = HresultMessage(L"D3DCompile(VS)", hr);
             return false;
         }
-        hr = D3DCompile(pixel_shader, strlen(pixel_shader), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, ps.GetAddressOf(), shader_error.ReleaseAndGetAddressOf());
+        const char* selected_pixel_shader =
+            display_transform_ == DisplayTransform::OcioAces13Rec709
+                ? ocio_aces13_rec709_pixel_shader
+                : pixel_shader;
+        hr = D3DCompile(selected_pixel_shader, strlen(selected_pixel_shader), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, ps.GetAddressOf(), shader_error.ReleaseAndGetAddressOf());
         if (FAILED(hr))
         {
             error = HresultMessage(L"D3DCompile(PS)", hr);
@@ -1326,6 +1480,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     UINT present_duration_ = 1;
     bool exclusive_fullscreen_ = false;
     bool collect_dxgi_stats_ = false;
+    DisplayTransform display_transform_ = DisplayTransform::Linear;
     uint64_t frame_fence_values_[kMaxBackBufferCount] {};
     HANDLE fence_event_ = nullptr;
     HANDLE frame_latency_waitable_ = nullptr;
@@ -2013,6 +2168,7 @@ void UpdateTitle(HWND hwnd)
           << L"  jitter " << g_app->present_stats.jitter_frames
           << L"  max " << static_cast<int>(g_app->present_stats.max_frame_ms + 0.5) << L"ms"
           << L"  fmt " << TextureFormatName(g_app->snapshot.texture_format)
+          << L"  view " << DisplayTransformName(g_app->options.display_transform)
           << L"  resident " << g_app->snapshot.resident_count << L"/" << g_app->snapshot.active_window
           << L"  held " << g_app->present_stats.held_frames
           << L"  misses " << g_app->misses
@@ -2182,6 +2338,24 @@ int wmain(int argc, wchar_t** argv)
 
     RequestFrame(*app.stream.shared, 0);
     RefreshSnapshotAndCache(1000);
+    const int warmup_target = AdaptiveWarmupTarget(app.snapshot, app.options.fps);
+    if (app.options.producer_runway < 0)
+        app.options.producer_runway = AutoProducerRunway(app.snapshot, app.options.fps);
+    const int warmup_timeout_ms = app.options.warmup_ms < 0
+        ? AutoWarmupTimeoutMs(app.snapshot, warmup_target, app.options.fps)
+        : app.options.warmup_ms;
+    std::wcout << L"dynamic playback sizing warmupFrames=" << warmup_target
+               << L" activeWindow=" << app.snapshot.active_window
+               << L" producerRunway=" << app.options.producer_runway
+               << L" warmupTimeoutMs=" << warmup_timeout_ms
+               << L" displayTransform=\"" << DisplayTransformName(app.options.display_transform) << L"\""
+               << L" frameMiB=" << (dwab_stream_sizing::EstimateResidentTextureBytes(
+                    static_cast<int>(app.snapshot.width),
+                    static_cast<int>(app.snapshot.height),
+                    app.snapshot.texture_format == static_cast<uint32_t>(dwab_stream::TextureFormat::Rgba16Float)
+                        ? dwab_stream::TextureFormat::Rgba16Float
+                        : dwab_stream::TextureFormat::Bc6u) / dwab_stream_sizing::kMiB)
+               << L"\n";
 
     WNDCLASSW wc {};
     wc.lpfnWndProc = WndProc;
@@ -2235,6 +2409,7 @@ int wmain(int argc, wchar_t** argv)
             app.options.frame_latency,
             app.options.present_duration,
             app.options.exclusive,
+            app.options.display_transform,
             error))
     {
         std::wcerr << error << L"\n";
@@ -2258,11 +2433,8 @@ int wmain(int argc, wchar_t** argv)
     auto next_title = std::chrono::steady_clock::now();
     auto next_warmup_preview = std::chrono::steady_clock::now();
     const auto warmup_started = std::chrono::steady_clock::now();
-    auto last_warmup_sample = warmup_started;
-    int last_ready_count = 0;
-    double warmup_fill_fps = 0.0;
     while (!app.quit && std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now() - warmup_started).count() < app.options.warmup_ms)
+               std::chrono::steady_clock::now() - warmup_started).count() < warmup_timeout_ms)
     {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
         {
@@ -2271,25 +2443,8 @@ int wmain(int argc, wchar_t** argv)
         }
 
         RefreshSnapshotAndCache(50);
-        const int full_warmup_target = std::max<int>(
-            1,
-            std::min<int>(
-                static_cast<int>(app.snapshot.frame_count),
-                std::max<int>(1, static_cast<int>(app.snapshot.active_window))));
-        const int ready_count = CountContiguousReady(app.snapshot, 0, full_warmup_target);
+        const int ready_count = CountContiguousReady(app.snapshot, 0, warmup_target);
         const auto now = std::chrono::steady_clock::now();
-        const double sample_seconds = std::chrono::duration<double>(now - last_warmup_sample).count();
-        if (sample_seconds >= 0.25)
-        {
-            const int ready_delta = std::max(0, ready_count - last_ready_count);
-            const double instant_fps = static_cast<double>(ready_delta) / sample_seconds;
-            warmup_fill_fps = warmup_fill_fps <= 0.0
-                ? instant_fps
-                : (warmup_fill_fps * 0.70 + instant_fps * 0.30);
-            last_ready_count = ready_count;
-            last_warmup_sample = now;
-        }
-        const int warmup_target = AdaptiveWarmupTarget(app.snapshot, warmup_fill_fps, app.options.fps);
         if (ready_count >= warmup_target)
             break;
 

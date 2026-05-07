@@ -1,6 +1,7 @@
 #include "cuda_dwab_decoder.h"
 #include "d3d12_shared_ring.h"
 #include "dwab_stream_protocol.h"
+#include "dwab_stream_sizing.h"
 #include "sequence_probe.h"
 
 #include <windows.h>
@@ -29,14 +30,11 @@ namespace
 enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4 };
 constexpr int kReservedSlot = -2;
 constexpr int kRingSlots = 1536;
-constexpr int kDefaultActiveWindowSlots = 756;
 constexpr int kDefaultPrepareSlots = 128;
-constexpr int kDefaultPrepareAheadFrames = 1024;
 constexpr int kDefaultPrepareWorkers = 4;
 constexpr int kPlaybackPrepareLead = 96;
-constexpr uint64_t kMiB = 1024ull * 1024ull;
 constexpr uint64_t kResidentBudgetPercent = 75;
-constexpr uint64_t kScratchReserveBytes = 768ull * kMiB;
+constexpr uint64_t kScratchReserveBytes = 768ull * dwab_stream_sizing::kMiB;
 
 struct State
 {
@@ -66,10 +64,10 @@ struct State
     std::filesystem::path trace_log_path;
     std::ofstream trace_log;
     std::mutex trace_mutex;
-    int active_window_slots = kDefaultActiveWindowSlots;
+    int active_window_slots = 0;
     int prepare_slots = kDefaultPrepareSlots;
     int prepare_workers = kDefaultPrepareWorkers;
-    int prepare_ahead_frames = kDefaultPrepareAheadFrames;
+    int prepare_ahead_frames = 0;
     int chunk_threads = 12;
     DWORD parent_pid = 0;
     HANDLE parent_process = nullptr;
@@ -95,20 +93,11 @@ int WrapFrame(int frame)
     return wrapped < 0 ? wrapped + total : wrapped;
 }
 
-uint64_t EstimateResidentTextureBytes(
-    int width,
-    int height,
-    D3D12SharedTextureRing::OutputFormat format)
+dwab_stream::TextureFormat ProtocolTextureFormatForOutput(D3D12SharedTextureRing::OutputFormat format)
 {
-    if (width <= 0 || height <= 0)
-        return 0;
-    if (format == D3D12SharedTextureRing::OutputFormat::Bc6u)
-    {
-        const uint64_t blocks_x = static_cast<uint64_t>((width + 3) / 4);
-        const uint64_t blocks_y = static_cast<uint64_t>((height + 3) / 4);
-        return blocks_x * blocks_y * 16ull;
-    }
-    return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 8ull;
+    return format == D3D12SharedTextureRing::OutputFormat::Bc6u
+        ? dwab_stream::TextureFormat::Bc6u
+        : dwab_stream::TextureFormat::Rgba16Float;
 }
 
 uint64_t QueryAvailableResidentBudgetBytes()
@@ -144,7 +133,7 @@ uint64_t QueryAvailableResidentBudgetBytes()
 
     const uint64_t target_usage = (info.Budget * kResidentBudgetPercent) / 100ull;
     if (target_usage <= info.CurrentUsage + kScratchReserveBytes)
-        return std::max<uint64_t>(256ull * kMiB, info.Budget / 10ull);
+        return std::max<uint64_t>(256ull * dwab_stream_sizing::kMiB, info.Budget / 10ull);
     return target_usage - info.CurrentUsage - kScratchReserveBytes;
 }
 
@@ -154,7 +143,10 @@ size_t BudgetedRingSlotCount(
     size_t frame_count,
     D3D12SharedTextureRing::OutputFormat format)
 {
-    const uint64_t frame_bytes = EstimateResidentTextureBytes(width, height, format);
+    const uint64_t frame_bytes = dwab_stream_sizing::EstimateResidentTextureBytes(
+        width,
+        height,
+        ProtocolTextureFormatForOutput(format));
     const uint64_t budget_bytes = QueryAvailableResidentBudgetBytes();
     if (frame_bytes == 0 || budget_bytes == 0)
         return std::min<size_t>(kRingSlots, std::max<size_t>(1, frame_count));
@@ -231,9 +223,7 @@ bool TryConsumeUploadPermitLocked()
 
 dwab_stream::TextureFormat ProtocolTextureFormat()
 {
-    return g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u
-        ? dwab_stream::TextureFormat::Bc6u
-        : dwab_stream::TextureFormat::Rgba16Float;
+    return ProtocolTextureFormatForOutput(g.output_format);
 }
 
 const wchar_t* OutputFormatName()
@@ -416,6 +406,7 @@ bool InitShared(const std::wstring& name, const std::filesystem::path& folder, s
     g.shared->height = static_cast<uint32_t>(g.probe.first_frame.height);
     g.shared->frame_count = static_cast<uint32_t>(g.probe.files.size());
     g.shared->slot_count = static_cast<uint32_t>(std::min<size_t>(g.ring.SlotCount(), dwab_stream::kMaxSlots));
+    g.shared->active_window = static_cast<int32_t>(std::max<int>(1, g.active_window_slots));
     g.shared->direct_gpu_textures = 3u;
     g.shared->state = static_cast<uint32_t>(dwab_stream::StreamState::Caching);
     g.shared->texture_format = static_cast<uint32_t>(ProtocolTextureFormat());
@@ -845,11 +836,11 @@ int wmain(int argc, wchar_t** argv)
         }
         else if (arg == L"--prepare-ahead" && (i + 1) < argc)
         {
-            g.prepare_ahead_frames = std::clamp(_wtoi(argv[++i]), 1, 4096);
+            g.prepare_ahead_frames = std::clamp(_wtoi(argv[++i]), 0, 4096);
         }
         else if (arg == L"--active-window" && (i + 1) < argc)
         {
-            g.active_window_slots = std::clamp(_wtoi(argv[++i]), 1, kRingSlots - 4);
+            g.active_window_slots = std::clamp(_wtoi(argv[++i]), 0, kRingSlots - 4);
         }
         else if (arg == L"--chunk-threads" && (i + 1) < argc)
         {
@@ -898,6 +889,19 @@ int wmain(int argc, wchar_t** argv)
                << L" size=" << g.probe.first_frame.width << L"x" << g.probe.first_frame.height << L"\n";
 
     const std::wstring stream_name = MakeStreamName(folder);
+    const dwab_stream::TextureFormat protocol_format = ProtocolTextureFormat();
+    const auto desired_sizing = dwab_stream_sizing::MakePlaybackSizing(
+        static_cast<int>(g.probe.files.size()),
+        g.probe.first_frame.width,
+        g.probe.first_frame.height,
+        protocol_format,
+        dwab_stream_sizing::kDefaultPlaybackFps,
+        kRingSlots - dwab_stream_sizing::kRingGuardSlots);
+    const bool auto_active_window = g.active_window_slots <= 0;
+    const bool auto_prepare_ahead = g.prepare_ahead_frames <= 0;
+    int requested_active_window = auto_active_window
+        ? desired_sizing.active_window_frames
+        : g.active_window_slots;
     const size_t budgeted_ring_slots = BudgetedRingSlotCount(
         g.probe.first_frame.width,
         g.probe.first_frame.height,
@@ -905,22 +909,34 @@ int wmain(int argc, wchar_t** argv)
         g.output_format);
     const size_t requested_ring_slots = std::min<size_t>(
         std::max<size_t>(1, g.probe.files.size()),
-        static_cast<size_t>(std::max<int>(1, g.active_window_slots)) + 4ull);
+        static_cast<size_t>(std::max<int>(1, requested_active_window)) + dwab_stream_sizing::kRingGuardSlots);
     const size_t ring_slots = std::min(budgeted_ring_slots, requested_ring_slots);
     g.active_window_slots = std::min<int>(
-        g.active_window_slots,
-        std::max<int>(1, static_cast<int>(ring_slots) - 4));
-    const uint64_t resident_bytes = EstimateResidentTextureBytes(
+        requested_active_window,
+        std::max<int>(1, static_cast<int>(ring_slots) - dwab_stream_sizing::kRingGuardSlots));
+    g.prepare_ahead_frames = auto_prepare_ahead
+        ? std::min<int>(
+            static_cast<int>(std::max<size_t>(1, g.probe.files.size())),
+            g.active_window_slots + dwab_stream_sizing::kPrepareLeadFrames)
+        : std::min<int>(
+            static_cast<int>(std::max<size_t>(1, g.probe.files.size())),
+            std::max<int>(g.active_window_slots, g.prepare_ahead_frames));
+    const uint64_t resident_bytes = dwab_stream_sizing::EstimateResidentTextureBytes(
         g.probe.first_frame.width,
         g.probe.first_frame.height,
-        g.output_format);
+        protocol_format);
     const uint64_t resident_budget = QueryAvailableResidentBudgetBytes();
     std::wcerr << L"initializing d3d12 ring metadata slots=" << ring_slots
                << L" budgetedSlots=" << budgeted_ring_slots
                << L" format=" << OutputFormatName()
                << L" bc6mode=" << Bc6QualityName()
-               << L" estimatedFrameMiB=" << (resident_bytes / kMiB)
-               << L" residentBudgetMiB=" << (resident_budget / kMiB)
+               << L" estimatedFrameMiB=" << (resident_bytes / dwab_stream_sizing::kMiB)
+               << L" residentBudgetMiB=" << (resident_budget / dwab_stream_sizing::kMiB)
+               << L" estimatedProcessMs=" << desired_sizing.estimated_process_ms
+               << L" desiredWarmup=" << desired_sizing.warmup_frames
+               << L" autoActive=" << (auto_active_window ? L"true" : L"false")
+               << L" autoPrepareAhead=" << (auto_prepare_ahead ? L"true" : L"false")
+               << L" prepareAhead=" << g.prepare_ahead_frames
                << L" activeWindow=" << g.active_window_slots << L"...\n";
     if (!g.ring.Initialize(g.probe.first_frame.width, g.probe.first_frame.height, ring_slots, stream_name, g.output_format, g.bc6_quality, error))
     {

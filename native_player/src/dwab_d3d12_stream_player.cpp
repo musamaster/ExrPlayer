@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwctype>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -23,6 +24,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef EXR_PLAYER_HAS_OCIO
+#define EXR_PLAYER_HAS_OCIO 0
+#endif
+
+#if EXR_PLAYER_HAS_OCIO
+#include <OpenColorIO/OpenColorIO.h>
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -36,7 +45,7 @@ constexpr UINT kSwapchainFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJ
 enum class DisplayTransform
 {
     Linear = 0,
-    OcioAces13Rec709 = 1
+    OcioAces13Srgb = 1
 };
 
 struct Options
@@ -68,7 +77,7 @@ struct Options
     int chunk_threads = 12;
     int producer_runway = -1;
     bool dxgi_stats = false;
-    DisplayTransform display_transform = DisplayTransform::Linear;
+    DisplayTransform display_transform = DisplayTransform::OcioAces13Srgb;
 };
 
 struct SharedView
@@ -152,11 +161,14 @@ bool ParseDisplayTransform(const std::wstring& raw, DisplayTransform& out_transf
         out_transform = DisplayTransform::Linear;
         return true;
     }
-    if (value == L"ocio13-rec709" || value == L"ocio-aces13-rec709" ||
+    if (value == L"ocio13-srgb" || value == L"ocio-aces13-srgb" ||
+        value == L"aces13-srgb" || value == L"aces1.3-srgb" ||
+        value == L"aces-1.3-srgb" || value == L"srgb" ||
+        value == L"ocio13-rec709" || value == L"ocio-aces13-rec709" ||
         value == L"aces13-rec709" || value == L"aces1.3-rec709" ||
         value == L"aces-1.3-rec709" || value == L"rec709")
     {
-        out_transform = DisplayTransform::OcioAces13Rec709;
+        out_transform = DisplayTransform::OcioAces13Srgb;
         return true;
     }
     return false;
@@ -166,8 +178,8 @@ const wchar_t* DisplayTransformName(DisplayTransform transform)
 {
     switch (transform)
     {
-    case DisplayTransform::OcioAces13Rec709:
-        return L"OCIO ACES 1.3 Rec.709";
+    case DisplayTransform::OcioAces13Srgb:
+        return L"OCIO ACES 1.3 sRGB";
     case DisplayTransform::Linear:
     default:
         return L"Linear";
@@ -282,13 +294,14 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             if (!ParseDisplayTransform(argv[++i], options.display_transform))
             {
-                std::wcerr << L"Unknown display transform. Use linear or ocio13-rec709.\n";
+                std::wcerr << L"Unknown display transform. Use linear or ocio13-srgb.\n";
                 return false;
             }
         }
-        else if (arg == L"--ocio13-rec709" || arg == L"--aces13-rec709")
+        else if (arg == L"--ocio13-srgb" || arg == L"--aces13-srgb" ||
+                 arg == L"--ocio13-rec709" || arg == L"--aces13-rec709")
         {
-            options.display_transform = DisplayTransform::OcioAces13Rec709;
+            options.display_transform = DisplayTransform::OcioAces13Srgb;
         }
         else if (arg == L"--linear-display" || arg == L"--no-display-transform")
         {
@@ -390,7 +403,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-rec709] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -636,6 +649,86 @@ struct RenderBreakdown
     uint32_t media_approved_duration = 0;
     uint32_t media_composition_mode = 0;
 };
+
+std::wstring WidenAscii(const std::string& text)
+{
+    return std::wstring(text.begin(), text.end());
+}
+
+bool BuildOcioAces13SrgbPixelShader(std::string& out_shader, std::wstring& error)
+{
+#if EXR_PLAYER_HAS_OCIO
+    try
+    {
+        namespace OCIO = OCIO_NAMESPACE;
+
+        const OCIO::ConstConfigRcPtr config =
+            OCIO::Config::CreateFromBuiltinConfig("cg-config-v2.2.0_aces-v1.3_ocio-v2.4");
+        const OCIO::ConstProcessorRcPtr processor =
+            config->getProcessor("ACEScg", "sRGB - Display", "ACES 1.0 - SDR Video", OCIO::TRANSFORM_DIR_FORWARD);
+        const OCIO::ConstGPUProcessorRcPtr gpu_processor =
+            processor->getOptimizedGPUProcessor(OCIO::OPTIMIZATION_DEFAULT);
+
+        OCIO::GpuShaderDescRcPtr shader_desc = OCIO::GpuShaderDesc::CreateShaderDesc();
+        shader_desc->setLanguage(OCIO::GPU_LANGUAGE_HLSL_SM_5_0);
+        shader_desc->setFunctionName("OCIOConvert");
+        shader_desc->setResourcePrefix("Ocio");
+        shader_desc->setAllowTexture1D(false);
+        gpu_processor->extractGpuShaderInfo(shader_desc);
+
+        // This ACES 1.3 display-view compiles to pure HLSL on OCIO 2.4/2.5.
+        // If a future config emits LUT resources, fail loudly rather than
+        // silently falling back to a wrong approximation.
+        if (shader_desc->getNumTextures() != 0 || shader_desc->getNum3DTextures() != 0)
+        {
+            std::wstringstream ss;
+            ss << L"OCIO ACES 1.3 sRGB generated "
+               << shader_desc->getNumTextures() << L" 2D LUT(s) and "
+               << shader_desc->getNum3DTextures() << L" 3D LUT(s); LUT binding is not implemented in the native viewer yet.";
+            error = ss.str();
+            return false;
+        }
+
+        const char* generated_ocio = shader_desc->getShaderText();
+        if (!generated_ocio || generated_ocio[0] == '\0')
+        {
+            error = L"OCIO generated an empty shader.";
+            return false;
+        }
+
+        out_shader = R"(
+Texture2D<float4> frame_tex : register(t0);
+SamplerState frame_sampler : register(s0);
+
+)";
+        out_shader += generated_ocio;
+        out_shader += R"(
+
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    float4 sample = frame_tex.Sample(frame_sampler, uv);
+    float4 display = OCIOConvert(float4(sample.rgb, 1.0));
+    return float4(display.rgb, 1.0);
+}
+)";
+        return true;
+    }
+    catch (const OCIO_NAMESPACE::Exception& ex)
+    {
+        error = L"OCIO ACES 1.3 sRGB shader generation failed: " + WidenAscii(ex.what());
+        return false;
+    }
+    catch (const std::exception& ex)
+    {
+        error = L"OCIO ACES 1.3 sRGB shader generation failed: " + WidenAscii(ex.what());
+        return false;
+    }
+#else
+    (void)out_shader;
+    error = L"OCIO display transform requested, but this build was not linked with OpenColorIO.";
+    return false;
+#endif
+}
 
 class D3D12StreamRenderer
 {
@@ -1220,55 +1313,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 }
 )";
 
-        constexpr const char* ocio_aces13_rec709_pixel_shader = R"(
-Texture2D<float4> frame_tex : register(t0);
-SamplerState frame_sampler : register(s0);
-
-float3 AcesCgToLinearRec709(float3 acescg)
-{
-    return float3(
-        dot(float3( 1.70505, -0.62179, -0.08326), acescg),
-        dot(float3(-0.13026,  1.14080, -0.01055), acescg),
-        dot(float3(-0.02400, -0.12897,  1.15297), acescg));
-}
-
-float3 AcesFit(float3 color)
-{
-    color = max(color, float3(0.0, 0.0, 0.0));
-    const float3x3 aces_input = {
-        0.59719, 0.35458, 0.04823,
-        0.07600, 0.90834, 0.01566,
-        0.02840, 0.13383, 0.83777
-    };
-    const float3x3 aces_output = {
-         1.60475, -0.53108, -0.07367,
-        -0.10208,  1.10813, -0.00605,
-        -0.00327, -0.07276,  1.07602
-    };
-    color = mul(aces_input, color);
-    float3 a = color * (color + 0.0245786) - 0.000090537;
-    float3 b = color * (0.983729 * color + 0.4329510) + 0.238081;
-    color = a / b;
-    return saturate(mul(aces_output, color));
-}
-
-float3 LinearToDisplayRec709(float3 linear_rgb)
-{
-    linear_rgb = saturate(linear_rgb);
-    float3 low = linear_rgb * 4.5;
-    float3 high = 1.099 * pow(linear_rgb, 0.45) - 0.099;
-    return lerp(low, high, step(0.018, linear_rgb));
-}
-
-float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
-{
-    float4 sample = frame_tex.Sample(frame_sampler, uv);
-    float3 linear_rec709 = AcesCgToLinearRec709(sample.rgb);
-    float3 display_rgb = AcesFit(linear_rec709);
-    return float4(LinearToDisplayRec709(display_rgb), 1.0);
-}
-)";
-
         ComPtr<ID3DBlob> vs;
         ComPtr<ID3DBlob> ps;
         ComPtr<ID3DBlob> shader_error;
@@ -1278,10 +1322,14 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             error = HresultMessage(L"D3DCompile(VS)", hr);
             return false;
         }
-        const char* selected_pixel_shader =
-            display_transform_ == DisplayTransform::OcioAces13Rec709
-                ? ocio_aces13_rec709_pixel_shader
-                : pixel_shader;
+        std::string ocio_pixel_shader;
+        const char* selected_pixel_shader = pixel_shader;
+        if (display_transform_ == DisplayTransform::OcioAces13Srgb)
+        {
+            if (!BuildOcioAces13SrgbPixelShader(ocio_pixel_shader, error))
+                return false;
+            selected_pixel_shader = ocio_pixel_shader.c_str();
+        }
         hr = D3DCompile(selected_pixel_shader, strlen(selected_pixel_shader), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, ps.GetAddressOf(), shader_error.ReleaseAndGetAddressOf());
         if (FAILED(hr))
         {

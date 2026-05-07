@@ -39,7 +39,8 @@ Useful flags:
 - `--active-window 0`: default auto cache sizing from frame count, texture size, and GPU memory budget.
 - `--prepare-ahead 0`: default auto prepare runway based on the active window.
 - `--warmup-ms -1`: default auto warmup timeout derived from the dynamic warmup frame count.
-- `--display-transform ocio13-rec709`: optional shader-side ACES 1.3/Rec.709 display preview.
+- `--display-transform ocio13-srgb`: default OCIO-generated ACEScg to sRGB display preview. The EXR/BC6U cache remains raw linear; this is only the final viewer pass.
+- `--display-transform linear`: raw linear debug view with no display transform.
 - `--present-log path.csv`: optional timing log.
 - `--sidecar-trace-log path.csv`: optional decode/upload trace log.
 - `--dxgi-stats`: optional DXGI frame-stat probing when available.

@@ -6,6 +6,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(EXR_PLAYER_ENABLE_CUDA "Enable CUDA DWAB decode/upload path" ON)
+option(EXR_PLAYER_ENABLE_UE_OCIO "Use Unreal Engine's bundled OpenColorIO SDK for native viewer display transforms" ON)
+set(EXR_PLAYER_UE_ENGINE_ROOT "C:/Program Files/Epic Games/UE_5.7/Engine" CACHE PATH "Unreal Engine root used for bundled OpenColorIO SDK")
 
 if(EXR_PLAYER_ENABLE_CUDA)
   include(CheckLanguage)
@@ -20,6 +22,18 @@ endif()
 find_package(OpenEXR CONFIG REQUIRED)
 
 set(EXR_PLAYER_VCPKG_LIB_DIR "${CMAKE_SOURCE_DIR}/vcpkg_installed/x64-windows/lib")
+
+set(EXR_PLAYER_UE_OCIO_DEPLOY "${EXR_PLAYER_UE_ENGINE_ROOT}/Source/ThirdParty/OpenColorIO/Deploy/OpenColorIO")
+set(EXR_PLAYER_UE_OCIO_LIB_DIR "${EXR_PLAYER_UE_OCIO_DEPLOY}/lib/Win64/x64")
+set(EXR_PLAYER_UE_IMATH_LIB "${EXR_PLAYER_UE_ENGINE_ROOT}/Source/ThirdParty/Imath/Deploy/Imath-3.1.12/VS2015/x64/lib/Imath-3_1.lib")
+set(EXR_PLAYER_UE_ZLIB_LIB "${EXR_PLAYER_UE_ENGINE_ROOT}/Source/ThirdParty/zlib/1.3/lib/Win64/Release/zlibstatic.lib")
+if(EXR_PLAYER_ENABLE_UE_OCIO
+   AND EXISTS "${EXR_PLAYER_UE_OCIO_DEPLOY}/include/OpenColorIO/OpenColorIO.h"
+   AND EXISTS "${EXR_PLAYER_UE_OCIO_LIB_DIR}/OpenColorIO.lib"
+   AND EXISTS "${EXR_PLAYER_UE_IMATH_LIB}"
+   AND EXISTS "${EXR_PLAYER_UE_ZLIB_LIB}")
+  set(EXR_PLAYER_HAS_UE_OCIO ON)
+endif()
 
 set(EXR_PLAYER_COMMON_DEFINES
   UNICODE
@@ -37,6 +51,7 @@ set(OPENEXR_CORE_INTERNAL_DIR
 function(configure_exr_player_target target_name)
   target_include_directories(${target_name} PRIVATE native_player/src)
   target_compile_definitions(${target_name} PRIVATE ${EXR_PLAYER_COMMON_DEFINES})
+  target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
   target_link_libraries(${target_name} PRIVATE
     OpenEXR::OpenEXR
     OpenEXR::OpenEXRCore
@@ -78,6 +93,29 @@ function(configure_exr_player_target target_name)
   )
 endfunction()
 
+function(configure_exr_player_ocio_target target_name)
+  if(EXR_PLAYER_HAS_UE_OCIO)
+    target_compile_definitions(${target_name} PRIVATE
+      EXR_PLAYER_HAS_OCIO=1
+      OpenColorIO_SKIP_IMPORTS
+    )
+    target_include_directories(${target_name} PRIVATE
+      "${EXR_PLAYER_UE_OCIO_DEPLOY}/include"
+    )
+    target_link_libraries(${target_name} PRIVATE
+      "${EXR_PLAYER_UE_OCIO_LIB_DIR}/libexpatMD.lib"
+      "${EXR_PLAYER_UE_OCIO_LIB_DIR}/libminizip-ng.lib"
+      "${EXR_PLAYER_UE_OCIO_LIB_DIR}/pystring.lib"
+      "${EXR_PLAYER_UE_OCIO_LIB_DIR}/yaml-cpp.lib"
+      "${EXR_PLAYER_UE_OCIO_LIB_DIR}/OpenColorIO.lib"
+      "${EXR_PLAYER_UE_IMATH_LIB}"
+      "${EXR_PLAYER_UE_ZLIB_LIB}"
+    )
+  else()
+    target_compile_definitions(${target_name} PRIVATE EXR_PLAYER_HAS_OCIO=0)
+  endif()
+endfunction()
+
 add_executable(dwab_stream_inspect
   native_player/src/dwab_stream_inspect.cpp
 )
@@ -104,3 +142,4 @@ add_executable(dwab_d3d12_stream_player
   native_player/src/dwab_d3d12_stream_player.cpp
 )
 configure_exr_player_target(dwab_d3d12_stream_player)
+configure_exr_player_ocio_target(dwab_d3d12_stream_player)

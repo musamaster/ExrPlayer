@@ -38,6 +38,9 @@ Useful flags:
 - `--bc6u-normal`: HDR-ready BC6U resident textures.
 - `--active-window 0`: default auto cache sizing from frame count, texture size, and GPU memory budget.
 - `--vram-budget-percent 90`: default sidecar resident cache budget, based on currently available local GPU memory.
+- `--hybrid-cache` / `--no-hybrid-cache`: experimental RAM/VRAM two-tier cache in the `codex/ram-vram-cache` side worktree. VRAM remains the only presentation path; system RAM stores farther-ahead prepared DWAB frames so they can promote into VRAM without rereading EXRs.
+- `--ram-cache-window 0`: default auto system-RAM prepare runway. Set an explicit frame count to cache farther ahead than the VRAM active window.
+- `--ram-cache-budget-percent 50`: default percent of currently available system RAM available to the pageable prepared-frame tier.
 - `--prepare-ahead 0`: default auto prepare runway based on the active window.
 - `--warmup-ms -1`: default auto warmup timeout derived from the dynamic warmup frame count.
 - `--display-transform ocio13-srgb`: default OCIO-generated ACEScg to sRGB display preview. The EXR/BC6U cache remains raw linear; this is only the final viewer pass.

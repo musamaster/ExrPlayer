@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(EXR_PLAYER_ENABLE_CUDA "Enable CUDA DWAB decode/upload path" ON)
 option(EXR_PLAYER_ENABLE_UE_OCIO "Use Unreal Engine's bundled OpenColorIO SDK for native viewer display transforms" ON)
+set(EXR_PLAYER_DEPS_ROOT "${CMAKE_SOURCE_DIR}" CACHE PATH "Repository/dependency root containing vcpkg_installed")
 set(EXR_PLAYER_UE_ENGINE_ROOT "C:/Program Files/Epic Games/UE_5.7/Engine" CACHE PATH "Unreal Engine root used for bundled OpenColorIO SDK")
 
 if(EXR_PLAYER_ENABLE_CUDA)
@@ -21,7 +22,7 @@ endif()
 
 find_package(OpenEXR CONFIG REQUIRED)
 
-set(EXR_PLAYER_VCPKG_LIB_DIR "${CMAKE_SOURCE_DIR}/vcpkg_installed/x64-windows/lib")
+set(EXR_PLAYER_VCPKG_LIB_DIR "${EXR_PLAYER_DEPS_ROOT}/vcpkg_installed/x64-windows/lib")
 
 set(EXR_PLAYER_UE_OCIO_DEPLOY "${EXR_PLAYER_UE_ENGINE_ROOT}/Source/ThirdParty/OpenColorIO/Deploy/OpenColorIO")
 set(EXR_PLAYER_UE_OCIO_LIB_DIR "${EXR_PLAYER_UE_OCIO_DEPLOY}/lib/Win64/x64")
@@ -45,7 +46,7 @@ set(EXR_PLAYER_COMMON_DEFINES
 )
 
 set(OPENEXR_CORE_INTERNAL_DIR
-  "${CMAKE_SOURCE_DIR}/vcpkg_installed/vcpkg/blds/openexr/src/v3.4.10-b0f6f6113a.clean/src/lib/OpenEXRCore"
+  "${EXR_PLAYER_DEPS_ROOT}/vcpkg_installed/vcpkg/blds/openexr/src/v3.4.10-b0f6f6113a.clean/src/lib/OpenEXRCore"
 )
 
 function(configure_exr_player_target target_name)

@@ -28,12 +28,14 @@ using Microsoft::WRL::ComPtr;
 namespace
 {
 enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4 };
+constexpr uint8_t RamCached = 5;
 constexpr int kReservedSlot = -2;
 constexpr int kRingSlots = static_cast<int>(dwab_stream::kMaxSlots);
 constexpr int kDefaultPrepareSlots = 128;
 constexpr int kDefaultPrepareWorkers = 4;
 constexpr int kPlaybackPrepareLead = 96;
 constexpr uint64_t kDefaultResidentBudgetPercent = 90;
+constexpr uint64_t kDefaultRamCacheBudgetPercent = 50;
 constexpr uint64_t kScratchReserveBytes = 768ull * dwab_stream_sizing::kMiB;
 
 struct State
@@ -45,6 +47,7 @@ struct State
     std::vector<int> slot_to_frame;
     std::vector<std::shared_ptr<CudaDwabPreparedFrame>> prepared;
     std::vector<int> prepared_slot;
+    std::vector<uint64_t> prepared_ram_bytes;
     std::vector<std::chrono::high_resolution_clock::time_point> prepared_ready_time;
     std::vector<std::shared_ptr<CudaDwabPreparedFrame>> slots;
     std::vector<int> free_slots;
@@ -75,6 +78,11 @@ struct State
     D3D12SharedTextureRing::OutputFormat output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
     int bc6_quality = 1;
     uint64_t resident_budget_percent = kDefaultResidentBudgetPercent;
+    bool hybrid_cache_enabled = true;
+    int ram_cache_window_frames = 0;
+    uint64_t ram_cache_budget_percent = kDefaultRamCacheBudgetPercent;
+    uint64_t ram_cache_budget_bytes = 0;
+    uint64_t ram_cache_bytes = 0;
 };
 
 State g;
@@ -93,6 +101,8 @@ int WrapFrame(int frame)
     const int wrapped = frame % total;
     return wrapped < 0 ? wrapped + total : wrapped;
 }
+
+int ForwardDistance(int from_frame, int to_frame);
 
 dwab_stream::TextureFormat ProtocolTextureFormatForOutput(D3D12SharedTextureRing::OutputFormat format)
 {
@@ -144,6 +154,18 @@ uint64_t QueryAvailableResidentBudgetBytes()
     return (usable_available * std::clamp<uint64_t>(g.resident_budget_percent, 1ull, 100ull)) / 100ull;
 }
 
+uint64_t QuerySystemRamCacheBudgetBytes()
+{
+    MEMORYSTATUSEX status {};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status) || status.ullAvailPhys == 0)
+        return 0;
+
+    const uint64_t reserve = std::min<uint64_t>(2ull * 1024ull * dwab_stream_sizing::kMiB, status.ullAvailPhys / 3ull);
+    const uint64_t available = status.ullAvailPhys > reserve ? status.ullAvailPhys - reserve : status.ullAvailPhys / 2ull;
+    return (available * std::clamp<uint64_t>(g.ram_cache_budget_percent, 1ull, 100ull)) / 100ull;
+}
+
 size_t BudgetedRingSlotCount(
     int width,
     int height,
@@ -185,6 +207,18 @@ int PrepareWindowSize()
     return std::min<int>(total, std::max<int>(ActiveWindowSize(), std::max<int>(1, g.prepare_ahead_frames)));
 }
 
+int RamCacheWindowSize()
+{
+    const int total = static_cast<int>(g.states.size());
+    if (total <= 0)
+        return 0;
+    if (!g.hybrid_cache_enabled)
+        return PrepareWindowSize();
+    return std::min<int>(
+        total,
+        std::max<int>(PrepareWindowSize(), std::max<int>(1, g.ram_cache_window_frames)));
+}
+
 int PrefillWindowSize()
 {
     const int total = static_cast<int>(g.states.size());
@@ -205,11 +239,110 @@ int PreparedLeadLocked()
     {
         const int frame = WrapFrame(start + offset);
         const uint8_t state = g.states[static_cast<size_t>(frame)];
-        if (state != Prepared && state != Uploading && state != Resident)
+        if (state != Prepared && state != Uploading && state != Resident && state != RamCached)
             break;
         ++lead;
     }
     return lead;
+}
+
+uint64_t PreparedFramePageableBytes(const CudaDwabPreparedFrame& frame)
+{
+    return sizeof(CudaDwabPreparedFrame) +
+        frame.DcCount() * sizeof(uint16_t) +
+        frame.AcCount() * sizeof(uint16_t) +
+        frame.ac_offsets.size() * sizeof(uint32_t) +
+        frame.ac_counts.size() * sizeof(uint32_t) +
+        frame.chunk_dc_bases.size() * sizeof(uint32_t) +
+        frame.chunk_ac_bases.size() * sizeof(uint32_t) +
+        frame.chunk_ac_meta_bases.size() * sizeof(uint32_t) +
+        frame.chunk_plane_blocks.size() * sizeof(uint32_t);
+}
+
+std::shared_ptr<CudaDwabPreparedFrame> ClonePreparedFramePageable(const CudaDwabPreparedFrame& source)
+{
+    auto clone = std::make_shared<CudaDwabPreparedFrame>();
+    clone->width = source.width;
+    clone->height = source.height;
+    clone->scanlines_per_chunk = source.scanlines_per_chunk;
+    clone->total_blocks_x = source.total_blocks_x;
+    clone->total_blocks_y = source.total_blocks_y;
+    clone->prepare_ms = source.prepare_ms;
+    clone->read_ms = source.read_ms;
+    clone->cpu_decode_ms = source.cpu_decode_ms;
+    clone->ac_huffman_ms = source.ac_huffman_ms;
+    clone->dc_decode_ms = source.dc_decode_ms;
+    clone->ac_meta_ms = source.ac_meta_ms;
+    clone->dc.assign(source.DcData(), source.DcData() + source.DcCount());
+    clone->ac.assign(source.AcData(), source.AcData() + source.AcCount());
+    clone->ac_offsets = source.ac_offsets;
+    clone->ac_counts = source.ac_counts;
+    clone->chunk_dc_bases = source.chunk_dc_bases;
+    clone->chunk_ac_bases = source.chunk_ac_bases;
+    clone->chunk_ac_meta_bases = source.chunk_ac_meta_bases;
+    clone->chunk_plane_blocks = source.chunk_plane_blocks;
+    return clone;
+}
+
+int RamCachedCountLocked()
+{
+    return static_cast<int>(std::count(g.states.begin(), g.states.end(), RamCached));
+}
+
+void DropRamCachedFrameLocked(int frame_index)
+{
+    if (frame_index < 0 || frame_index >= static_cast<int>(g.states.size()))
+        return;
+    const size_t index = static_cast<size_t>(frame_index);
+    if (g.states[index] != RamCached)
+        return;
+    if (index < g.prepared_ram_bytes.size())
+    {
+        g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.prepared_ram_bytes[index]);
+        g.prepared_ram_bytes[index] = 0;
+    }
+    g.prepared[index].reset();
+    g.prepared_slot[index] = -1;
+    g.states[index] = Missing;
+}
+
+void EvictRamCacheLocked(uint64_t needed_bytes = 0)
+{
+    if (!g.hybrid_cache_enabled)
+        return;
+
+    const int total = static_cast<int>(g.states.size());
+    const int start = RequestedFrame();
+    const int window = RamCacheWindowSize();
+    for (int frame = 0; frame < total; ++frame)
+    {
+        if (g.states[static_cast<size_t>(frame)] == RamCached &&
+            ForwardDistance(start, frame) >= window)
+        {
+            DropRamCachedFrameLocked(frame);
+        }
+    }
+
+    while (g.ram_cache_budget_bytes > 0 &&
+           g.ram_cache_bytes + needed_bytes > g.ram_cache_budget_bytes)
+    {
+        int victim = -1;
+        int farthest = -1;
+        for (int frame = 0; frame < total; ++frame)
+        {
+            if (g.states[static_cast<size_t>(frame)] != RamCached)
+                continue;
+            const int distance = ForwardDistance(start, frame);
+            if (distance > farthest)
+            {
+                farthest = distance;
+                victim = frame;
+            }
+        }
+        if (victim < 0)
+            break;
+        DropRamCachedFrameLocked(victim);
+    }
 }
 
 bool UploadPermitRequiredLocked()
@@ -578,20 +711,38 @@ int FindPrepareJobLocked()
     const int total = static_cast<int>(g.states.size());
     const int start = RequestedFrame();
     const int window = PrepareWindowSize();
+    const int ram_window = RamCacheWindowSize();
     const int prefill_window = PrefillWindowSize();
     const bool prefill = g.uploads.load() < prefill_window;
     const int max_playback_lead = prefill
         ? std::min(window, prefill_window)
         : std::min(window, ActiveWindowSize() + kPlaybackPrepareLead);
-    if (PreparedLeadLocked() >= max_playback_lead)
-        return -1;
-    for (int offset = 0; offset < window; ++offset)
+    if (PreparedLeadLocked() < max_playback_lead)
     {
-        const int frame = WrapFrame(start + offset);
-        if (g.states[static_cast<size_t>(frame)] == Missing)
+        for (int offset = 0; offset < window; ++offset)
         {
-            g.states[static_cast<size_t>(frame)] = Preparing;
-            return frame;
+            const int frame = WrapFrame(start + offset);
+            if (g.states[static_cast<size_t>(frame)] == Missing)
+            {
+                g.states[static_cast<size_t>(frame)] = Preparing;
+                return frame;
+            }
+        }
+    }
+
+    if (g.hybrid_cache_enabled &&
+        ram_window > window &&
+        (g.ram_cache_budget_bytes == 0 ||
+         g.ram_cache_bytes < g.ram_cache_budget_bytes))
+    {
+        for (int offset = window; offset < ram_window; ++offset)
+        {
+            const int frame = WrapFrame(start + offset);
+            if (g.states[static_cast<size_t>(frame)] == Missing)
+            {
+                g.states[static_cast<size_t>(frame)] = Preparing;
+                return frame;
+            }
         }
     }
     return -1;
@@ -625,15 +776,60 @@ void PrepareWorker()
 
         std::wstring error;
         const bool ok = PrepareDwabFrameCudaInput(g.probe.files[static_cast<size_t>(frame_index)], g.chunk_threads, *frame, error);
+        std::shared_ptr<CudaDwabPreparedFrame> ram_frame;
+        uint64_t ram_frame_bytes = 0;
+        if (ok && g.hybrid_cache_enabled)
+        {
+            bool wants_ram_cache = false;
+            {
+                std::scoped_lock lock(g.mutex);
+                if (ForwardDistance(RequestedFrame(), frame_index) >= PrepareWindowSize())
+                    wants_ram_cache = true;
+            }
+            if (wants_ram_cache)
+            {
+                ram_frame = ClonePreparedFramePageable(*frame);
+                ram_frame_bytes = PreparedFramePageableBytes(*ram_frame);
+            }
+        }
         {
             std::scoped_lock lock(g.mutex);
             if (ok)
             {
                 g.last_prepare_ms = frame->prepare_ms;
-                g.prepared[static_cast<size_t>(frame_index)] = frame;
-                g.prepared_slot[static_cast<size_t>(frame_index)] = slot_id;
+                const bool should_ram_cache =
+                    ram_frame &&
+                    g.hybrid_cache_enabled &&
+                    ForwardDistance(RequestedFrame(), frame_index) >= PrepareWindowSize();
+                if (should_ram_cache)
+                    EvictRamCacheLocked(ram_frame_bytes);
+                if (should_ram_cache &&
+                    (g.ram_cache_budget_bytes == 0 ||
+                     g.ram_cache_bytes + ram_frame_bytes <= g.ram_cache_budget_bytes))
+                {
+                    g.prepared[static_cast<size_t>(frame_index)] = ram_frame;
+                    g.prepared_slot[static_cast<size_t>(frame_index)] = -1;
+                    g.prepared_ram_bytes[static_cast<size_t>(frame_index)] = ram_frame_bytes;
+                    g.ram_cache_bytes += ram_frame_bytes;
+                    g.states[static_cast<size_t>(frame_index)] = RamCached;
+                    g.free_slots.push_back(slot_id);
+                }
+                else if (should_ram_cache)
+                {
+                    g.prepared[static_cast<size_t>(frame_index)].reset();
+                    g.prepared_slot[static_cast<size_t>(frame_index)] = -1;
+                    g.prepared_ram_bytes[static_cast<size_t>(frame_index)] = 0;
+                    g.states[static_cast<size_t>(frame_index)] = Missing;
+                    g.free_slots.push_back(slot_id);
+                }
+                else
+                {
+                    g.prepared[static_cast<size_t>(frame_index)] = frame;
+                    g.prepared_slot[static_cast<size_t>(frame_index)] = slot_id;
+                    g.prepared_ram_bytes[static_cast<size_t>(frame_index)] = 0;
+                    g.states[static_cast<size_t>(frame_index)] = Prepared;
+                }
                 g.prepared_ready_time[static_cast<size_t>(frame_index)] = Clock::now();
-                g.states[static_cast<size_t>(frame_index)] = Prepared;
                 ++g.prepares;
             }
             else
@@ -657,7 +853,8 @@ int FindUploadJobLocked()
     for (int offset = 0; offset < window; ++offset)
     {
         const int frame = WrapFrame(start + offset);
-        if (g.states[static_cast<size_t>(frame)] == Prepared)
+        const uint8_t state = g.states[static_cast<size_t>(frame)];
+        if (state == Prepared || state == RamCached)
         {
             g.states[static_cast<size_t>(frame)] = Uploading;
             return frame;
@@ -679,7 +876,7 @@ void UploadWorker()
         {
             std::unique_lock lock(g.mutex);
             g.cv.wait_for(lock, std::chrono::milliseconds(10), [] {
-                return g.stop.load() || std::any_of(g.states.begin(), g.states.end(), [](uint8_t s) { return s == Prepared; });
+                return g.stop.load() || std::any_of(g.states.begin(), g.states.end(), [](uint8_t s) { return s == Prepared || s == RamCached; });
             });
             if (g.stop.load())
                 return;
@@ -703,6 +900,11 @@ void UploadWorker()
             frame = g.prepared[static_cast<size_t>(frame_index)];
             prep_slot = g.prepared_slot[static_cast<size_t>(frame_index)];
             prepared_at = g.prepared_ready_time[static_cast<size_t>(frame_index)];
+            if (g.prepared_ram_bytes[static_cast<size_t>(frame_index)] > 0)
+            {
+                g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.prepared_ram_bytes[static_cast<size_t>(frame_index)]);
+                g.prepared_ram_bytes[static_cast<size_t>(frame_index)] = 0;
+            }
             g.prepared[static_cast<size_t>(frame_index)].reset();
             g.prepared_slot[static_cast<size_t>(frame_index)] = -1;
         }
@@ -857,6 +1059,22 @@ int wmain(int argc, wchar_t** argv)
         {
             g.resident_budget_percent = static_cast<uint64_t>(std::clamp(_wtoi(argv[++i]), 1, 100));
         }
+        else if ((arg == L"--ram-cache-window" || arg == L"--system-ram-cache-window") && (i + 1) < argc)
+        {
+            g.ram_cache_window_frames = std::clamp(_wtoi(argv[++i]), 0, 32768);
+        }
+        else if ((arg == L"--ram-cache-budget-percent" || arg == L"--system-ram-budget-percent") && (i + 1) < argc)
+        {
+            g.ram_cache_budget_percent = static_cast<uint64_t>(std::clamp(_wtoi(argv[++i]), 1, 100));
+        }
+        else if (arg == L"--no-hybrid-cache")
+        {
+            g.hybrid_cache_enabled = false;
+        }
+        else if (arg == L"--hybrid-cache")
+        {
+            g.hybrid_cache_enabled = true;
+        }
         else if (arg == L"--trace-log" && (i + 1) < argc)
         {
             g.trace_log_path = argv[++i];
@@ -879,6 +1097,9 @@ int wmain(int argc, wchar_t** argv)
                << L" prepareAhead=" << g.prepare_ahead_frames
                << L" activeWindow=" << g.active_window_slots
                << L" vramBudgetPercent=" << g.resident_budget_percent
+               << L" hybridCache=" << (g.hybrid_cache_enabled ? L"true" : L"false")
+               << L" ramCacheWindow=" << g.ram_cache_window_frames
+               << L" ramCacheBudgetPercent=" << g.ram_cache_budget_percent
                << L" parentPid=" << g.parent_pid << L"\n";
 
     if (g.parent_pid != 0)
@@ -933,6 +1154,18 @@ int wmain(int argc, wchar_t** argv)
         : std::min<int>(
             static_cast<int>(std::max<size_t>(1, g.probe.files.size())),
             std::max<int>(g.active_window_slots, g.prepare_ahead_frames));
+    if (g.hybrid_cache_enabled)
+    {
+        g.ram_cache_budget_bytes = QuerySystemRamCacheBudgetBytes();
+        if (g.ram_cache_window_frames <= 0)
+        {
+            const int total_frames = static_cast<int>(std::max<size_t>(1, g.probe.files.size()));
+            g.ram_cache_window_frames = std::min<int>(
+                total_frames,
+                std::max<int>(g.prepare_ahead_frames, g.active_window_slots * 3));
+        }
+        g.ram_cache_window_frames = std::max<int>(g.ram_cache_window_frames, g.prepare_ahead_frames);
+    }
     const uint64_t resident_bytes = dwab_stream_sizing::EstimateResidentTextureBytes(
         g.probe.first_frame.width,
         g.probe.first_frame.height,
@@ -945,6 +1178,8 @@ int wmain(int argc, wchar_t** argv)
                << L" estimatedFrameMiB=" << (resident_bytes / dwab_stream_sizing::kMiB)
                << L" residentBudgetMiB=" << (resident_budget / dwab_stream_sizing::kMiB)
                << L" residentBudgetPercent=" << g.resident_budget_percent
+               << L" ramCacheWindow=" << (g.hybrid_cache_enabled ? g.ram_cache_window_frames : 0)
+               << L" ramCacheBudgetMiB=" << (g.ram_cache_budget_bytes / dwab_stream_sizing::kMiB)
                << L" estimatedProcessMs=" << desired_sizing.estimated_process_ms
                << L" desiredWarmup=" << desired_sizing.warmup_frames
                << L" autoActive=" << (auto_active_window ? L"true" : L"false")
@@ -970,6 +1205,7 @@ int wmain(int argc, wchar_t** argv)
     g.slot_to_frame.assign(g.ring.SlotCount(), -1);
     g.prepared.resize(g.probe.files.size());
     g.prepared_slot.assign(g.probe.files.size(), -1);
+    g.prepared_ram_bytes.assign(g.probe.files.size(), 0);
     g.prepared_ready_time.resize(g.probe.files.size());
     for (int i = 0; i < g.prepare_slots; ++i)
     {
@@ -1018,10 +1254,21 @@ int wmain(int argc, wchar_t** argv)
         }
 
         const int uploaded = g.uploads.load();
+        {
+            std::scoped_lock lock(g.mutex);
+            EvictRamCacheLocked();
+        }
         PublishStats(dwab_stream::StreamState::Caching);
         if (uploaded != last_report && (uploaded % 30) == 0)
         {
             last_report = uploaded;
+            int ram_cached = 0;
+            uint64_t ram_mib = 0;
+            {
+                std::scoped_lock lock(g.mutex);
+                ram_cached = RamCachedCountLocked();
+                ram_mib = g.ram_cache_bytes / dwab_stream_sizing::kMiB;
+            }
             std::wcout << L"uploaded=" << uploaded
                        << L" prepares=" << g.prepares.load()
                        << L" prepMs=" << g.last_prepare_ms.load()
@@ -1029,6 +1276,8 @@ int wmain(int argc, wchar_t** argv)
                        << L" reconstructMs=" << g.ring.LastReconstructMs()
                        << L" cudaCopyMs=" << g.ring.LastCudaCopyMs()
                        << L" bc6GpuWaitMs=" << g.ring.LastBc6DispatchMs()
+                       << L" ramCached=" << ram_cached
+                       << L" ramMiB=" << ram_mib
                        << L"\n";
         }
         if (!serve && uploaded >= std::min<int>(max_frames, static_cast<int>(g.probe.files.size())))

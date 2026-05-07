@@ -77,6 +77,9 @@ struct Options
     int chunk_threads = 12;
     int producer_runway = -1;
     int vram_budget_percent = 90;
+    bool hybrid_cache = true;
+    int ram_cache_window = 0;
+    int ram_cache_budget_percent = 50;
     bool dxgi_stats = false;
     DisplayTransform display_transform = DisplayTransform::OcioAces13Srgb;
 };
@@ -344,6 +347,22 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.vram_budget_percent = std::clamp(_wtoi(argv[++i]), 1, 100);
         }
+        else if ((arg == L"--ram-cache-window" || arg == L"--system-ram-cache-window") && i + 1 < argc)
+        {
+            options.ram_cache_window = std::clamp(_wtoi(argv[++i]), 0, 32768);
+        }
+        else if ((arg == L"--ram-cache-budget-percent" || arg == L"--system-ram-budget-percent") && i + 1 < argc)
+        {
+            options.ram_cache_budget_percent = std::clamp(_wtoi(argv[++i]), 1, 100);
+        }
+        else if (arg == L"--no-hybrid-cache")
+        {
+            options.hybrid_cache = false;
+        }
+        else if (arg == L"--hybrid-cache")
+        {
+            options.hybrid_cache = true;
+        }
         else if (arg == L"--run-frames" && i + 1 < argc)
         {
             options.run_frames = std::max<int>(1, _wtoi(argv[++i]));
@@ -408,7 +427,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -439,7 +458,10 @@ bool LaunchSidecar(const Options& options, const std::wstring& stream_name, Proc
         L" --prepare-ahead " + std::to_wstring(options.prepare_ahead) +
         L" --active-window " + std::to_wstring(options.active_window) +
         L" --chunk-threads " + std::to_wstring(options.chunk_threads) +
-        L" --vram-budget-percent " + std::to_wstring(options.vram_budget_percent);
+        L" --vram-budget-percent " + std::to_wstring(options.vram_budget_percent) +
+        L" --ram-cache-window " + std::to_wstring(options.ram_cache_window) +
+        L" --ram-cache-budget-percent " + std::to_wstring(options.ram_cache_budget_percent);
+    command += options.hybrid_cache ? L" --hybrid-cache" : L" --no-hybrid-cache";
     if (options.texture_format == L"bc6u")
         command += (std::clamp(options.bc6_quality, 0, 1) == 0) ? L" --bc6u-fast" : L" --bc6u-normal";
     if (!options.sidecar_trace_log_path.empty())
@@ -2403,6 +2425,9 @@ int wmain(int argc, wchar_t** argv)
                << L" producerRunway=" << app.options.producer_runway
                << L" warmupTimeoutMs=" << warmup_timeout_ms
                << L" vramBudgetPercent=" << app.options.vram_budget_percent
+               << L" hybridCache=" << (app.options.hybrid_cache ? L"true" : L"false")
+               << L" ramCacheWindow=" << app.options.ram_cache_window
+               << L" ramCacheBudgetPercent=" << app.options.ram_cache_budget_percent
                << L" displayTransform=\"" << DisplayTransformName(app.options.display_transform) << L"\""
                << L" frameMiB=" << (dwab_stream_sizing::EstimateResidentTextureBytes(
                     static_cast<int>(app.snapshot.width),

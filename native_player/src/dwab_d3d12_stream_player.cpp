@@ -61,6 +61,7 @@ struct Options
     int active_window = 756;
     int chunk_threads = 12;
     int producer_runway = 600;
+    bool dxgi_stats = false;
 };
 
 struct SharedView
@@ -302,6 +303,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.cache_only = true;
         }
+        else if (arg == L"--dxgi-stats")
+        {
+            options.dxgi_stats = true;
+        }
         else if (arg == L"--fullscreen")
         {
             options.fullscreen = true;
@@ -326,7 +331,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -527,6 +532,12 @@ struct RenderBreakdown
     double present_ms = 0.0;
     double signal_ms = 0.0;
     uint64_t signal_value = 0;
+    uint32_t media_stats_valid = 0;
+    uint32_t media_present_count = 0;
+    uint32_t media_present_refresh_count = 0;
+    uint32_t media_sync_refresh_count = 0;
+    uint32_t media_approved_duration = 0;
+    uint32_t media_composition_mode = 0;
 };
 
 class D3D12StreamRenderer
@@ -622,6 +633,11 @@ public:
     {
         before_present_callback_ = callback;
         before_present_context_ = context;
+    }
+
+    void SetCollectDxgiStats(bool enabled)
+    {
+        collect_dxgi_stats_ = enabled;
     }
 
     bool PrepareTextureSrv(uint32_t slot_index, const wchar_t* texture_name, std::wstring& error)
@@ -811,6 +827,7 @@ private:
         QueryPerformanceCounter(&after);
         out_present_ms = TicksToMs(after.QuadPart - before.QuadPart);
         timing.present_ms = out_present_ms;
+        CaptureMediaStats(timing);
         QueryPerformanceCounter(&t0);
         timing.signal_value = SignalFrame(backbuffer_index);
         QueryPerformanceCounter(&t1);
@@ -919,6 +936,7 @@ private:
             return false;
         }
         swapchain1.As(&swapchain_);
+        swapchain_.As(&media_swapchain_);
         if (kSwapchainFlags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
         {
             swapchain_->SetMaximumFrameLatency(frame_latency_);
@@ -941,9 +959,35 @@ private:
         if (!swapchain_ || present_duration_ == 0)
             return;
 
-        ComPtr<IDXGISwapChainMedia> media;
-        if (SUCCEEDED(swapchain_.As(&media)) && media)
-            media->SetPresentDuration(present_duration_);
+        if (media_swapchain_)
+            media_swapchain_->SetPresentDuration(present_duration_);
+    }
+
+    void CaptureMediaStats(RenderBreakdown& timing)
+    {
+        if (!collect_dxgi_stats_ || !media_swapchain_)
+            return;
+
+        DXGI_FRAME_STATISTICS_MEDIA stats {};
+        if (SUCCEEDED(media_swapchain_->GetFrameStatisticsMedia(&stats)))
+        {
+            timing.media_stats_valid = 1;
+            timing.media_present_count = stats.PresentCount;
+            timing.media_present_refresh_count = stats.PresentRefreshCount;
+            timing.media_sync_refresh_count = stats.SyncRefreshCount;
+            timing.media_approved_duration = stats.ApprovedPresentDuration;
+            timing.media_composition_mode = static_cast<uint32_t>(stats.CompositionMode);
+            return;
+        }
+
+        DXGI_FRAME_STATISTICS swap_stats {};
+        if (SUCCEEDED(swapchain_->GetFrameStatistics(&swap_stats)))
+        {
+            timing.media_stats_valid = 1;
+            timing.media_present_count = swap_stats.PresentCount;
+            timing.media_present_refresh_count = swap_stats.PresentRefreshCount;
+            timing.media_sync_refresh_count = swap_stats.SyncRefreshCount;
+        }
     }
 
     bool CreateRenderTargets(std::wstring& error)
@@ -1260,6 +1304,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<IDXGISwapChain3> swapchain_;
+    ComPtr<IDXGISwapChainMedia> media_swapchain_;
     ComPtr<ID3D12DescriptorHeap> rtv_heap_;
     ComPtr<ID3D12DescriptorHeap> srv_heap_;
     ComPtr<ID3D12CommandAllocator> allocators_[kMaxBackBufferCount];
@@ -1280,6 +1325,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     UINT frame_latency_ = kDefaultSwapchainFrameLatency;
     UINT present_duration_ = 1;
     bool exclusive_fullscreen_ = false;
+    bool collect_dxgi_stats_ = false;
     uint64_t frame_fence_values_[kMaxBackBufferCount] {};
     HANDLE fence_event_ = nullptr;
     HANDLE frame_latency_waitable_ = nullptr;
@@ -1310,6 +1356,12 @@ struct PresentSample
     double execute_ms = 0.0;
     double signal_ms = 0.0;
     uint32_t held = 0;
+    uint32_t display_drop = 0;
+    uint32_t media_valid = 0;
+    uint32_t media_present_count = 0;
+    uint32_t media_present_refresh_count = 0;
+    uint32_t media_sync_refresh_count = 0;
+    uint32_t media_refresh_delta = 0;
 };
 
 struct PresentStats
@@ -1321,12 +1373,18 @@ struct PresentStats
     uint64_t visual_drop_frames = 0;
     uint64_t hard_drop_frames = 0;
     uint64_t jitter_frames = 0;
+    uint64_t display_drop_frames = 0;
+    uint64_t display_stat_frames = 0;
     uint64_t missed_frames = 0;
     uint64_t held_frames = 0;
     uint64_t samples_written = 0;
     double measured_fps = 0.0;
     double max_frame_ms = 0.0;
     double last_present_ms = 0.0;
+    bool have_media_stats = false;
+    uint32_t last_media_present_count = 0;
+    uint32_t last_media_present_refresh_count = 0;
+    uint32_t last_media_sync_refresh_count = 0;
     std::vector<PresentSample> samples;
 
     void Initialize(bool keep_samples)
@@ -1338,12 +1396,18 @@ struct PresentStats
         visual_drop_frames = 0;
         hard_drop_frames = 0;
         jitter_frames = 0;
+        display_drop_frames = 0;
+        display_stat_frames = 0;
         missed_frames = 0;
         held_frames = 0;
         samples_written = 0;
         measured_fps = 0.0;
         max_frame_ms = 0.0;
         last_present_ms = 0.0;
+        have_media_stats = false;
+        last_media_present_count = 0;
+        last_media_present_refresh_count = 0;
+        last_media_sync_refresh_count = 0;
         samples.clear();
         if (keep_samples)
             samples.reserve(24000);
@@ -1379,6 +1443,22 @@ struct PresentStats
         last_frame = now;
         const bool visual_drop = held || std::abs(frame_ms - target_ms) > 0.75;
         const bool hard_drop = held || frame_ms > target_ms * 1.5;
+        bool display_drop = false;
+        uint32_t media_refresh_delta = 0;
+        if (presented && breakdown.media_stats_valid)
+        {
+            ++display_stat_frames;
+            if (have_media_stats)
+            {
+                media_refresh_delta = breakdown.media_present_refresh_count - last_media_present_refresh_count;
+                const uint32_t present_delta = breakdown.media_present_count - last_media_present_count;
+                display_drop = held || present_delta != 1 || media_refresh_delta > 1;
+            }
+            have_media_stats = true;
+            last_media_present_count = breakdown.media_present_count;
+            last_media_present_refresh_count = breakdown.media_present_refresh_count;
+            last_media_sync_refresh_count = breakdown.media_sync_refresh_count;
+        }
         if (presented)
         {
             ++frames;
@@ -1394,6 +1474,8 @@ struct PresentStats
                 ++hard_drop_frames;
                 ++slow_frames;
             }
+            if (display_drop)
+                ++display_drop_frames;
             measured_fps = frame_ms > 0.0 ? 1000.0 / frame_ms : 0.0;
             if (held)
                 ++held_frames;
@@ -1403,6 +1485,7 @@ struct PresentStats
             ++missed_frames;
             ++visual_drop_frames;
             ++hard_drop_frames;
+            ++display_drop_frames;
             ++slow_frames;
         }
 
@@ -1428,7 +1511,13 @@ struct PresentStats
                 breakdown.encode_ms,
                 breakdown.execute_ms,
                 breakdown.signal_ms,
-                held ? 1u : 0u
+                held ? 1u : 0u,
+                display_drop ? 1u : 0u,
+                breakdown.media_stats_valid,
+                breakdown.media_present_count,
+                breakdown.media_present_refresh_count,
+                breakdown.media_sync_refresh_count,
+                media_refresh_delta
             });
         }
     }
@@ -1920,6 +2009,7 @@ void UpdateTitle(HWND hwnd)
           << L"  fps " << static_cast<int>(g_app->present_stats.measured_fps + 0.5)
           << L"  pdrops " << g_app->present_stats.slow_frames
           << L"  vdrops " << g_app->present_stats.visual_drop_frames
+          << L"  ddrops " << g_app->present_stats.display_drop_frames
           << L"  jitter " << g_app->present_stats.jitter_frames
           << L"  max " << static_cast<int>(g_app->present_stats.max_frame_ms + 0.5) << L"ms"
           << L"  fmt " << TextureFormatName(g_app->snapshot.texture_format)
@@ -1938,7 +2028,7 @@ void WritePresentLog()
     std::ofstream log(g_app->options.present_log_path, std::ios::binary);
     if (!log)
         return;
-    log << "sample,frame,presentMs,frameMs,visualDrop,hardDrop,miss,held,resident,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs,bindMs,waitBackbufferMs,encodeMs,executeMs,signalMs\n";
+    log << "sample,frame,presentMs,frameMs,visualDrop,hardDrop,displayDrop,miss,held,resident,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs,bindMs,waitBackbufferMs,encodeMs,executeMs,signalMs,mediaValid,mediaPresentCount,mediaPresentRefreshCount,mediaSyncRefreshCount,mediaRefreshDelta\n";
     for (size_t i = 0; i < g_app->present_stats.samples.size(); ++i)
     {
         const auto& sample = g_app->present_stats.samples[i];
@@ -1948,6 +2038,7 @@ void WritePresentLog()
             << sample.frame_ms << ','
             << sample.visual_drop << ','
             << sample.hard_drop << ','
+            << sample.display_drop << ','
             << sample.miss << ','
             << sample.held << ','
             << sample.resident << ','
@@ -1962,7 +2053,12 @@ void WritePresentLog()
             << sample.wait_backbuffer_ms << ','
             << sample.encode_ms << ','
             << sample.execute_ms << ','
-            << sample.signal_ms << '\n';
+            << sample.signal_ms << ','
+            << sample.media_valid << ','
+            << sample.media_present_count << ','
+            << sample.media_present_refresh_count << ','
+            << sample.media_sync_refresh_count << ','
+            << sample.media_refresh_delta << '\n';
     }
 }
 
@@ -1973,6 +2069,8 @@ void PrintPresentSummary()
     std::wcout << L"summary frames=" << g_app->present_stats.frames
                << L" pdrops=" << g_app->present_stats.slow_frames
                << L" vdrops=" << g_app->present_stats.visual_drop_frames
+               << L" ddrops=" << g_app->present_stats.display_drop_frames
+               << L" dstats=" << g_app->present_stats.display_stat_frames
                << L" hdrops=" << g_app->present_stats.hard_drop_frames
                << L" jitter=" << g_app->present_stats.jitter_frames
                << L" held=" << g_app->present_stats.held_frames
@@ -2142,6 +2240,7 @@ int wmain(int argc, wchar_t** argv)
         std::wcerr << error << L"\n";
         return 5;
     }
+    app.renderer.SetCollectDxgiStats(app.options.dxgi_stats);
     app.renderer.SetBeforePresentCallback(PermitPendingProducerUploadBeforePresent, &app);
     const std::wstring present_fence_name = MakePresentFenceName();
     if (!app.renderer.SharePresentFence(present_fence_name, error))

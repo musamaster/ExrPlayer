@@ -1767,6 +1767,7 @@ __global__ void DwaCoeffReconstructKernel(
 
 __global__ void DwaCompactReconstructKernel(
     uint32_t total_block_count,
+    uint32_t block_start,
     uint32_t blocks_x,
     uint32_t width,
     uint32_t height,
@@ -1781,7 +1782,7 @@ __global__ void DwaCompactReconstructKernel(
     const uint16_t* linear_lut,
     ushort4* output)
 {
-    const uint32_t block_index = blockIdx.x;
+    const uint32_t block_index = block_start + blockIdx.x;
     const int tid = threadIdx.x;
     if (block_index >= total_block_count || tid >= 64 || blocks_x == 0 || chunk_blocks_y == 0)
         return;
@@ -1861,6 +1862,64 @@ __global__ void DwaCompactReconstructKernel(
             dwa_to_linear_bits(float_to_half_bits(g), linear_lut),
             dwa_to_linear_bits(float_to_half_bits(b), linear_lut),
             float_to_half_bits(1.0f));
+}
+
+bool LaunchCompactReconstruct(
+    size_t total_plane_blocks,
+    uint32_t blocks_x,
+    uint32_t width,
+    uint32_t height,
+    uint32_t chunk_blocks_y,
+    const uint32_t* chunk_dc_bases,
+    const uint32_t* chunk_ac_meta_bases,
+    const uint32_t* chunk_plane_blocks,
+    const uint16_t* dc_values,
+    const uint16_t* ac_values,
+    const uint32_t* ac_offsets,
+    const uint32_t* ac_counts,
+    const uint16_t* linear_lut,
+    ushort4* output,
+    cudaStream_t stream,
+    bool cooperative,
+    std::wstring& error,
+    const wchar_t* label)
+{
+    if (total_plane_blocks > UINT32_MAX)
+    {
+        error = L"DWAB reconstruct block count exceeds CUDA kernel address range.";
+        return false;
+    }
+
+    // Give the graphics queue frequent scheduling points while the streamer is
+    // active. A single full-frame grid is fast in isolation, but it can sit on
+    // the GPU long enough to disturb vsync cadence.
+    constexpr uint32_t kBlocksPerLaunch = 8192;
+    const uint32_t total = static_cast<uint32_t>(total_plane_blocks);
+    for (uint32_t start = 0; start < total; start += kBlocksPerLaunch)
+    {
+        const uint32_t count = std::min<uint32_t>(kBlocksPerLaunch, total - start);
+        DwaCompactReconstructKernel<<<count, 64, 0, stream>>>(
+            total,
+            start,
+            blocks_x,
+            width,
+            height,
+            chunk_blocks_y,
+            chunk_dc_bases,
+            chunk_ac_meta_bases,
+            chunk_plane_blocks,
+            dc_values,
+            ac_values,
+            ac_offsets,
+            ac_counts,
+            linear_lut,
+            output);
+        if (!CheckCuda(cudaGetLastError(), error, label))
+            return false;
+        if (cooperative && !CheckCuda(cudaStreamSynchronize(stream), error, L"cudaStreamSynchronize cooperative reconstruct"))
+            return false;
+    }
+    return true;
 }
 
 __global__ void DwaBuildAcMetaKernel(
@@ -2264,8 +2323,8 @@ bool ReconstructPreparedDwabFrameCuda(
     const size_t total_plane_blocks =
         static_cast<size_t>(prepared.total_blocks_x) * static_cast<size_t>(prepared.total_blocks_y);
     const uint32_t chunk_blocks_y = static_cast<uint32_t>((prepared.scanlines_per_chunk + 7) / 8);
-    DwaCompactReconstructKernel<<<static_cast<unsigned int>(total_plane_blocks), 64, 0, cuda_state.stream>>>(
-        static_cast<uint32_t>(total_plane_blocks),
+    if (!LaunchCompactReconstruct(
+        total_plane_blocks,
         static_cast<uint32_t>(prepared.total_blocks_x),
         static_cast<uint32_t>(prepared.width),
         static_cast<uint32_t>(prepared.height),
@@ -2278,9 +2337,14 @@ bool ReconstructPreparedDwabFrameCuda(
         static_cast<const uint32_t*>(cuda_state.ac_offsets.ptr),
         static_cast<const uint32_t*>(cuda_state.ac_counts.ptr),
         static_cast<const uint16_t*>(cuda_state.linear_lut.ptr),
-        static_cast<ushort4*>(cuda_state.output.ptr));
-    if (!CheckCuda(cudaGetLastError(), error, L"DwaCompactReconstructKernel prepared"))
+        static_cast<ushort4*>(cuda_state.output.ptr),
+        cuda_state.stream,
+        false,
+        error,
+        L"DwaCompactReconstructKernel prepared"))
+    {
         return false;
+    }
 
     if (gpu_only)
     {
@@ -2392,8 +2456,8 @@ bool ReconstructPreparedDwabFrameCudaInto(
     const size_t total_plane_blocks =
         static_cast<size_t>(prepared.total_blocks_x) * static_cast<size_t>(prepared.total_blocks_y);
     const uint32_t chunk_blocks_y = static_cast<uint32_t>((prepared.scanlines_per_chunk + 7) / 8);
-    DwaCompactReconstructKernel<<<static_cast<unsigned int>(total_plane_blocks), 64, 0, cuda_state.stream>>>(
-        static_cast<uint32_t>(total_plane_blocks),
+    if (!LaunchCompactReconstruct(
+        total_plane_blocks,
         static_cast<uint32_t>(prepared.total_blocks_x),
         static_cast<uint32_t>(prepared.width),
         static_cast<uint32_t>(prepared.height),
@@ -2406,9 +2470,14 @@ bool ReconstructPreparedDwabFrameCudaInto(
         static_cast<const uint32_t*>(cuda_state.ac_offsets.ptr),
         static_cast<const uint32_t*>(cuda_state.ac_counts.ptr),
         static_cast<const uint16_t*>(cuda_state.linear_lut.ptr),
-        static_cast<ushort4*>(cuda_state.output.ptr));
-    if (!CheckCuda(cudaGetLastError(), error, L"DwaCompactReconstructKernel prepared into"))
+        static_cast<ushort4*>(cuda_state.output.ptr),
+        cuda_state.stream,
+        false,
+        error,
+        L"DwaCompactReconstructKernel prepared into"))
+    {
         return false;
+    }
 
     if (!CheckCuda(cudaMemcpyAsync(out_rgba_half, cuda_state.output.ptr, output_bytes, cudaMemcpyDeviceToHost, cuda_state.stream), error, L"cudaMemcpyAsync prepared into output") ||
         !CheckCuda(cudaStreamSynchronize(cuda_state.stream), error, L"cudaStreamSynchronize prepared into"))
@@ -2501,8 +2570,8 @@ bool ReconstructPreparedDwabFrameCudaDevice(
     const size_t total_plane_blocks =
         static_cast<size_t>(prepared.total_blocks_x) * static_cast<size_t>(prepared.total_blocks_y);
     const uint32_t chunk_blocks_y = static_cast<uint32_t>((prepared.scanlines_per_chunk + 7) / 8);
-    DwaCompactReconstructKernel<<<static_cast<unsigned int>(total_plane_blocks), 64, 0, cuda_state.stream>>>(
-        static_cast<uint32_t>(total_plane_blocks),
+    if (!LaunchCompactReconstruct(
+        total_plane_blocks,
         static_cast<uint32_t>(prepared.total_blocks_x),
         static_cast<uint32_t>(prepared.width),
         static_cast<uint32_t>(prepared.height),
@@ -2515,8 +2584,11 @@ bool ReconstructPreparedDwabFrameCudaDevice(
         static_cast<const uint32_t*>(cuda_state.ac_offsets.ptr),
         static_cast<const uint32_t*>(cuda_state.ac_counts.ptr),
         static_cast<const uint16_t*>(cuda_state.linear_lut.ptr),
-        static_cast<ushort4*>(cuda_state.output.ptr));
-    if (!CheckCuda(cudaGetLastError(), error, L"DwaCompactReconstructKernel prepared texture") ||
+        static_cast<ushort4*>(cuda_state.output.ptr),
+        cuda_state.stream,
+        true,
+        error,
+        L"DwaCompactReconstructKernel prepared texture") ||
         !CheckCuda(cudaStreamSynchronize(cuda_state.stream), error, L"cudaStreamSynchronize prepared texture"))
     {
         return false;
@@ -2808,8 +2880,8 @@ bool LoadDwabFrameCuda(
     }
 
     const uint32_t chunk_blocks_y = static_cast<uint32_t>((scanlines_per_chunk + 7) / 8);
-    DwaCompactReconstructKernel<<<static_cast<unsigned int>(total_plane_blocks), 64, 0, cuda_state.stream>>>(
-        static_cast<uint32_t>(total_plane_blocks),
+    if (!LaunchCompactReconstruct(
+        total_plane_blocks,
         static_cast<uint32_t>(total_blocks_x),
         static_cast<uint32_t>(width),
         static_cast<uint32_t>(height),
@@ -2822,9 +2894,14 @@ bool LoadDwabFrameCuda(
         static_cast<const uint32_t*>(cuda_state.ac_offsets.ptr),
         static_cast<const uint32_t*>(cuda_state.ac_counts.ptr),
         static_cast<const uint16_t*>(cuda_state.linear_lut.ptr),
-        static_cast<ushort4*>(cuda_state.output.ptr));
-    if (!CheckCuda(cudaGetLastError(), error, L"DwaCompactReconstructKernel"))
+        static_cast<ushort4*>(cuda_state.output.ptr),
+        cuda_state.stream,
+        false,
+        error,
+        L"DwaCompactReconstructKernel"))
+    {
         return false;
+    }
     if (timing_dwab)
     {
         if (!CheckCuda(cudaStreamSynchronize(cuda_state.stream), error, L"cudaStreamSynchronize kernel timing"))

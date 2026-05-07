@@ -396,8 +396,18 @@ bool EnsureThreadCuda(ThreadCudaState& state, std::wstring& error)
     }
     if (!CheckCuda(cudaSetDevice(0), error, L"cudaSetDevice"))
         return false;
-    if (!CheckCuda(cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking), error, L"cudaStreamCreateWithFlags"))
+    int least_priority = 0;
+    int greatest_priority = 0;
+    const cudaError_t priority_rc = cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority);
+    if (priority_rc == cudaSuccess)
+    {
+        if (!CheckCuda(cudaStreamCreateWithPriority(&state.stream, cudaStreamNonBlocking, least_priority), error, L"cudaStreamCreateWithPriority"))
+            return false;
+    }
+    else if (!CheckCuda(cudaStreamCreateWithFlags(&state.stream, cudaStreamNonBlocking), error, L"cudaStreamCreateWithFlags"))
+    {
         return false;
+    }
 
     state.initialized = true;
     return true;

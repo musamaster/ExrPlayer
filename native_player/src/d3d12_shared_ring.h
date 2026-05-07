@@ -57,6 +57,7 @@ public:
     OutputFormat Format() const { return output_format_; }
     int Bc6Quality() const { return bc6_quality_; }
     DXGI_FORMAT DxgiFormat() const;
+    bool OpenSharedFenceByName(const std::wstring& name, Microsoft::WRL::ComPtr<ID3D12Fence>& out_fence, std::wstring& error);
 
 private:
     struct Slot

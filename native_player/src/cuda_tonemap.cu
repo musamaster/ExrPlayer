@@ -552,6 +552,7 @@ struct CudaD3D12TextureInterop
     cudaExternalMemory_t external_memory = nullptr;
     cudaMipmappedArray_t mipmapped_array = nullptr;
     cudaArray_t array = nullptr;
+    cudaStream_t stream = nullptr;
     int width = 0;
     int height = 0;
 };
@@ -585,13 +586,26 @@ bool CudaCreateD3D12TextureInterop(
     interop->width = width;
     interop->height = height;
 
+    int least_priority = 0;
+    int greatest_priority = 0;
+    cudaError_t rc = cudaDeviceGetStreamPriorityRange(&least_priority, &greatest_priority);
+    if (rc == cudaSuccess)
+        rc = cudaStreamCreateWithPriority(&interop->stream, cudaStreamNonBlocking, least_priority);
+    if (rc != cudaSuccess)
+        rc = cudaStreamCreateWithFlags(&interop->stream, cudaStreamNonBlocking);
+    if (rc != cudaSuccess)
+    {
+        CudaDestroyD3D12TextureInterop(interop);
+        return CheckCuda(rc, error, L"CUDA D3D12 low-priority stream creation failed");
+    }
+
     cudaExternalMemoryHandleDesc memory_desc {};
     memory_desc.type = cudaExternalMemoryHandleTypeD3D12Resource;
     memory_desc.handle.win32.handle = shared_resource_handle;
     memory_desc.size = allocation_size;
     memory_desc.flags = cudaExternalMemoryDedicated;
 
-    cudaError_t rc = cudaImportExternalMemory(&interop->external_memory, &memory_desc);
+    rc = cudaImportExternalMemory(&interop->external_memory, &memory_desc);
     if (rc == cudaSuccess)
     {
         cudaExternalMemoryMipmappedArrayDesc array_desc {};
@@ -644,7 +658,7 @@ bool CudaCopyRGBAHalfDeviceToD3D12Texture(
 
     cudaGetLastError();
     const size_t row_bytes = static_cast<size_t>(width) * 4u * sizeof(uint16_t);
-    cudaError_t rc = cudaMemcpy2DToArray(
+    cudaError_t rc = cudaMemcpy2DToArrayAsync(
         interop->array,
         0,
         0,
@@ -652,9 +666,10 @@ bool CudaCopyRGBAHalfDeviceToD3D12Texture(
         row_bytes,
         row_bytes,
         static_cast<size_t>(height),
-        cudaMemcpyDeviceToDevice);
+        cudaMemcpyDeviceToDevice,
+        interop->stream);
     if (rc == cudaSuccess)
-        rc = cudaDeviceSynchronize();
+        rc = cudaStreamSynchronize(interop->stream);
     return CheckCuda(rc, error, L"CUDA D3D12 texture copy failed");
 }
 
@@ -672,6 +687,11 @@ void CudaDestroyD3D12TextureInterop(CudaD3D12TextureInterop* interop)
     {
         cudaDestroyExternalMemory(interop->external_memory);
         interop->external_memory = nullptr;
+    }
+    if (interop->stream)
+    {
+        cudaStreamDestroy(interop->stream);
+        interop->stream = nullptr;
     }
     delete interop;
 }

@@ -5,6 +5,8 @@
 
 #include <windows.h>
 #include <mmsystem.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -20,16 +22,21 @@
 #include <thread>
 #include <vector>
 
+using Microsoft::WRL::ComPtr;
+
 namespace
 {
 enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4 };
 constexpr int kReservedSlot = -2;
 constexpr int kRingSlots = 1536;
-constexpr int kDefaultActiveWindowSlots = kRingSlots - 4;
+constexpr int kDefaultActiveWindowSlots = 756;
 constexpr int kDefaultPrepareSlots = 128;
 constexpr int kDefaultPrepareAheadFrames = 1024;
 constexpr int kDefaultPrepareWorkers = 4;
 constexpr int kPlaybackPrepareLead = 96;
+constexpr uint64_t kMiB = 1024ull * 1024ull;
+constexpr uint64_t kResidentBudgetPercent = 75;
+constexpr uint64_t kScratchReserveBytes = 768ull * kMiB;
 
 struct State
 {
@@ -53,6 +60,8 @@ struct State
     std::atomic<double> last_prepare_ms { 0.0 };
     HANDLE shared_mapping = nullptr;
     dwab_stream::SharedState* shared = nullptr;
+    ComPtr<ID3D12Fence> player_present_fence;
+    std::wstring player_present_fence_name;
     int upload_cursor = 0;
     std::filesystem::path trace_log_path;
     std::ofstream trace_log;
@@ -86,6 +95,75 @@ int WrapFrame(int frame)
     return wrapped < 0 ? wrapped + total : wrapped;
 }
 
+uint64_t EstimateResidentTextureBytes(
+    int width,
+    int height,
+    D3D12SharedTextureRing::OutputFormat format)
+{
+    if (width <= 0 || height <= 0)
+        return 0;
+    if (format == D3D12SharedTextureRing::OutputFormat::Bc6u)
+    {
+        const uint64_t blocks_x = static_cast<uint64_t>((width + 3) / 4);
+        const uint64_t blocks_y = static_cast<uint64_t>((height + 3) / 4);
+        return blocks_x * blocks_y * 16ull;
+    }
+    return static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 8ull;
+}
+
+uint64_t QueryAvailableResidentBudgetBytes()
+{
+    ComPtr<IDXGIFactory6> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()))))
+        return 0;
+
+    ComPtr<IDXGIAdapter1> chosen;
+    for (UINT index = 0;; ++index)
+    {
+        ComPtr<IDXGIAdapter1> adapter;
+        const HRESULT hr = factory->EnumAdapters1(index, adapter.GetAddressOf());
+        if (hr == DXGI_ERROR_NOT_FOUND)
+            break;
+        if (FAILED(hr))
+            continue;
+        DXGI_ADAPTER_DESC1 desc {};
+        adapter->GetDesc1(&desc);
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
+            continue;
+        chosen = adapter;
+        break;
+    }
+
+    ComPtr<IDXGIAdapter3> adapter3;
+    if (!chosen || FAILED(chosen.As(&adapter3)))
+        return 0;
+
+    DXGI_QUERY_VIDEO_MEMORY_INFO info {};
+    if (FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+        return 0;
+
+    const uint64_t target_usage = (info.Budget * kResidentBudgetPercent) / 100ull;
+    if (target_usage <= info.CurrentUsage + kScratchReserveBytes)
+        return std::max<uint64_t>(256ull * kMiB, info.Budget / 10ull);
+    return target_usage - info.CurrentUsage - kScratchReserveBytes;
+}
+
+size_t BudgetedRingSlotCount(
+    int width,
+    int height,
+    size_t frame_count,
+    D3D12SharedTextureRing::OutputFormat format)
+{
+    const uint64_t frame_bytes = EstimateResidentTextureBytes(width, height, format);
+    const uint64_t budget_bytes = QueryAvailableResidentBudgetBytes();
+    if (frame_bytes == 0 || budget_bytes == 0)
+        return std::min<size_t>(kRingSlots, std::max<size_t>(1, frame_count));
+
+    const uint64_t per_slot = frame_bytes + 64ull * 1024ull;
+    const size_t budget_slots = static_cast<size_t>(std::max<uint64_t>(1, budget_bytes / per_slot));
+    return std::min<size_t>({ static_cast<size_t>(kRingSlots), std::max<size_t>(1, frame_count), budget_slots });
+}
+
 int RequestedFrame()
 {
     return g.shared ? WrapFrame(g.shared->requested_frame) : 0;
@@ -113,8 +191,7 @@ int PrefillWindowSize()
     const int total = static_cast<int>(g.states.size());
     if (total <= 0)
         return 0;
-    const int usable_slots = std::max<int>(1, static_cast<int>(g.ring.SlotCount()) - 4);
-    return std::min<int>(total, usable_slots);
+    return ActiveWindowSize();
 }
 
 int PreparedLeadLocked()
@@ -134,6 +211,22 @@ int PreparedLeadLocked()
         ++lead;
     }
     return lead;
+}
+
+bool UploadPermitRequiredLocked()
+{
+    return g.shared && g.uploads.load() >= PrefillWindowSize();
+}
+
+bool TryConsumeUploadPermitLocked()
+{
+    if (!UploadPermitRequiredLocked())
+        return true;
+    const uint64_t permit = g.shared->upload_permit_serial;
+    if (permit == g.shared->upload_consumed_serial)
+        return false;
+    ++g.shared->upload_consumed_serial;
+    return true;
 }
 
 dwab_stream::TextureFormat ProtocolTextureFormat()
@@ -178,10 +271,41 @@ bool IsFrameInActiveWindow(int frame_index)
     return frame_index >= 0 && window > 0 && ForwardDistance(RequestedFrame(), frame_index) < window;
 }
 
+bool EnsurePlayerPresentFenceOpenLocked()
+{
+    if (!g.shared || !g.shared->present_fence_name[0])
+        return false;
+
+    const std::wstring fence_name(g.shared->present_fence_name);
+    if (g.player_present_fence && g.player_present_fence_name == fence_name)
+        return true;
+
+    ComPtr<ID3D12Fence> fence;
+    std::wstring error;
+    if (!g.ring.OpenSharedFenceByName(fence_name, fence, error))
+        return false;
+
+    g.player_present_fence = fence;
+    g.player_present_fence_name = fence_name;
+    std::wcerr << L"opened player present fence " << fence_name << L"\n";
+    return true;
+}
+
+bool IsUploadSlotInUseByPlayerGpuLocked(size_t slot)
+{
+    if (!g.shared || slot >= dwab_stream::kMaxSlots || !EnsurePlayerPresentFenceOpenLocked())
+        return false;
+
+    const uint64_t fence_value = g.shared->slot_present_fence_values[slot];
+    return fence_value != 0 && g.player_present_fence->GetCompletedValue() < fence_value;
+}
+
 bool IsUploadSlotProtected(size_t slot)
 {
     if (!g.shared)
         return false;
+    if (IsUploadSlotInUseByPlayerGpuLocked(slot))
+        return true;
     for (uint32_t i = 0; i < dwab_stream::kProtectedSlots; ++i)
     {
         if (g.shared->protected_slots[i] == static_cast<int32_t>(slot))
@@ -298,6 +422,7 @@ bool InitShared(const std::wstring& name, const std::filesystem::path& folder, s
     g.shared->compression_flags = g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u
         ? (1u | (static_cast<uint32_t>(g.bc6_quality) << 8))
         : 0u;
+    std::fill(std::begin(g.shared->protected_slots), std::end(g.shared->protected_slots), -1);
     CopyWideTruncated(g.shared->stream_name, dwab_stream::kMaxNameChars, name);
     CopyWideTruncated(g.shared->sequence_path, dwab_stream::kMaxPathChars, folder.wstring());
     for (size_t i = 0; i < g.ring.SlotCount() && i < dwab_stream::kMaxSlots; ++i)
@@ -563,6 +688,13 @@ void UploadWorker()
             frame_index = FindUploadJobLocked();
             if (frame_index < 0)
                 continue;
+            if (!TryConsumeUploadPermitLocked())
+            {
+                g.states[static_cast<size_t>(frame_index)] = Prepared;
+                lock.unlock();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
             ring_slot_id = AcquireUploadSlotLocked(frame_index);
             if (ring_slot_id < 0)
             {
@@ -766,10 +898,30 @@ int wmain(int argc, wchar_t** argv)
                << L" size=" << g.probe.first_frame.width << L"x" << g.probe.first_frame.height << L"\n";
 
     const std::wstring stream_name = MakeStreamName(folder);
-    const size_t ring_slots = std::min<size_t>(kRingSlots, std::max<size_t>(1, g.probe.files.size()));
+    const size_t budgeted_ring_slots = BudgetedRingSlotCount(
+        g.probe.first_frame.width,
+        g.probe.first_frame.height,
+        g.probe.files.size(),
+        g.output_format);
+    const size_t requested_ring_slots = std::min<size_t>(
+        std::max<size_t>(1, g.probe.files.size()),
+        static_cast<size_t>(std::max<int>(1, g.active_window_slots)) + 4ull);
+    const size_t ring_slots = std::min(budgeted_ring_slots, requested_ring_slots);
+    g.active_window_slots = std::min<int>(
+        g.active_window_slots,
+        std::max<int>(1, static_cast<int>(ring_slots) - 4));
+    const uint64_t resident_bytes = EstimateResidentTextureBytes(
+        g.probe.first_frame.width,
+        g.probe.first_frame.height,
+        g.output_format);
+    const uint64_t resident_budget = QueryAvailableResidentBudgetBytes();
     std::wcerr << L"initializing d3d12 ring metadata slots=" << ring_slots
+               << L" budgetedSlots=" << budgeted_ring_slots
                << L" format=" << OutputFormatName()
-               << L" bc6mode=" << Bc6QualityName() << L"...\n";
+               << L" bc6mode=" << Bc6QualityName()
+               << L" estimatedFrameMiB=" << (resident_bytes / kMiB)
+               << L" residentBudgetMiB=" << (resident_budget / kMiB)
+               << L" activeWindow=" << g.active_window_slots << L"...\n";
     if (!g.ring.Initialize(g.probe.first_frame.width, g.probe.first_frame.height, ring_slots, stream_name, g.output_format, g.bc6_quality, error))
     {
         std::wcerr << L"d3d12 ring failed: " << error << L"\n";

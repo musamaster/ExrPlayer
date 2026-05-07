@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cwctype>
 #include <filesystem>
@@ -25,8 +26,10 @@ using Microsoft::WRL::ComPtr;
 
 namespace
 {
-constexpr uint32_t kBackBufferCount = 3;
-constexpr UINT kSwapchainFrameLatency = 1;
+constexpr uint32_t kMaxBackBufferCount = 8;
+constexpr uint32_t kDefaultBackBufferCount = 8;
+constexpr UINT kDefaultSwapchainFrameLatency = 2;
+constexpr UINT kSwapchainFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 constexpr double kWarmupSafetySeconds = 12.0;
 constexpr int kWarmupMinimumFrames = 240;
 
@@ -41,16 +44,23 @@ struct Options
     std::filesystem::path present_log_path;
     uint64_t run_frames = 0;
     int warmup_ms = 30000;
-    bool update_title = true;
+    bool update_title = false;
     UINT sync_interval = 1;
     bool software_pace = false;
     bool wait_frame_latency = false;
+    bool cache_only = false;
+    bool fullscreen = false;
+    bool exclusive = false;
+    uint32_t backbuffer_count = kDefaultBackBufferCount;
+    UINT frame_latency = kDefaultSwapchainFrameLatency;
+    UINT present_duration = 1;
     std::filesystem::path sidecar_trace_log_path;
     int prepare_workers = 4;
     int prepare_slots = 128;
     int prepare_ahead = 1024;
-    int active_window = 1532;
+    int active_window = 756;
     int chunk_threads = 12;
+    int producer_runway = 600;
 };
 
 struct SharedView
@@ -132,6 +142,22 @@ std::wstring MakeUniqueLaunchStreamName(const std::wstring& leaf)
         safe_leaf +
         L"_" + std::to_wstring(GetCurrentProcessId()) +
         L"_" + std::to_wstring(GetTickCount64() & 0xffffffull);
+}
+
+std::wstring MakePresentFenceName()
+{
+    return L"Local\\DWABF_" +
+        std::to_wstring(GetCurrentProcessId()) +
+        L"_" + std::to_wstring(GetTickCount64() & 0xffffffull);
+}
+
+void CopyWideTruncated(wchar_t* dst, size_t capacity, const std::wstring& src)
+{
+    if (!dst || capacity == 0)
+        return;
+    const size_t count = std::min(capacity - 1, src.size());
+    std::wmemcpy(dst, src.c_str(), count);
+    dst[count] = L'\0';
 }
 
 D3D12_RESOURCE_BARRIER Transition(
@@ -230,7 +256,11 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         }
         else if (arg == L"--active-window" && i + 1 < argc)
         {
-            options.active_window = std::clamp(_wtoi(argv[++i]), 1, 4092);
+            options.active_window = std::clamp(_wtoi(argv[++i]), 1, static_cast<int>(dwab_stream::kMaxSlots) - 4);
+        }
+        else if (arg == L"--producer-runway" && i + 1 < argc)
+        {
+            options.producer_runway = std::clamp(_wtoi(argv[++i]), 0, static_cast<int>(dwab_stream::kMaxSlots) - 1);
         }
         else if (arg == L"--chunk-threads" && i + 1 < argc)
         {
@@ -248,6 +278,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.update_title = false;
         }
+        else if (arg == L"--title")
+        {
+            options.update_title = true;
+        }
         else if (arg == L"--present0")
         {
             options.sync_interval = 0;
@@ -264,10 +298,35 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.wait_frame_latency = true;
         }
+        else if (arg == L"--cache-only")
+        {
+            options.cache_only = true;
+        }
+        else if (arg == L"--fullscreen")
+        {
+            options.fullscreen = true;
+        }
+        else if (arg == L"--exclusive")
+        {
+            options.fullscreen = true;
+            options.exclusive = true;
+        }
+        else if (arg == L"--backbuffers" && i + 1 < argc)
+        {
+            options.backbuffer_count = static_cast<uint32_t>(std::clamp(_wtoi(argv[++i]), 2, static_cast<int>(kMaxBackBufferCount)));
+        }
+        else if (arg == L"--frame-latency" && i + 1 < argc)
+        {
+            options.frame_latency = static_cast<UINT>(std::clamp(_wtoi(argv[++i]), 1, static_cast<int>(kMaxBackBufferCount)));
+        }
+        else if (arg == L"--present-duration" && i + 1 < argc)
+        {
+            options.present_duration = static_cast<UINT>(std::clamp(_wtoi(argv[++i]), 0, 4));
+        }
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -393,8 +452,18 @@ void RequestFrame(dwab_stream::SharedState& shared, int frame)
     if (shared.requested_frame != frame)
     {
         shared.requested_frame = frame;
+        MemoryBarrier();
         ++shared.request_serial;
+        MemoryBarrier();
     }
+}
+
+void PermitProducerUploads(dwab_stream::SharedState& shared, uint32_t count = 1)
+{
+    if (count == 0)
+        return;
+    shared.upload_permit_serial += count;
+    MemoryBarrier();
 }
 
 int FindReadySlot(const dwab_stream::SharedState& shared, int frame)
@@ -432,7 +501,7 @@ int AdaptiveWarmupTarget(
         1,
         std::min<int>(
             total,
-            std::max<int>(static_cast<int>(shared.active_window), static_cast<int>(shared.slot_count) - 4)));
+            std::max<int>(1, static_cast<int>(shared.active_window))));
 
     const int minimum = full_runway;
     if (fill_fps <= static_cast<double>(playback_fps))
@@ -449,12 +518,35 @@ const wchar_t* TextureFormatName(uint32_t format)
         format == static_cast<uint32_t>(dwab_stream::TextureFormat::Rgba16Float) ? L"rgba16f" : L"unknown";
 }
 
+struct RenderBreakdown
+{
+    double bind_ms = 0.0;
+    double wait_frame_ms = 0.0;
+    double encode_ms = 0.0;
+    double execute_ms = 0.0;
+    double present_ms = 0.0;
+    double signal_ms = 0.0;
+    uint64_t signal_value = 0;
+};
+
 class D3D12StreamRenderer
 {
 public:
-    bool Initialize(HWND hwnd, std::wstring& error)
+    using BeforePresentCallback = void (*)(void*);
+
+    bool Initialize(
+        HWND hwnd,
+        uint32_t backbuffer_count,
+        UINT frame_latency,
+        UINT present_duration,
+        bool exclusive_fullscreen,
+        std::wstring& error)
     {
         hwnd_ = hwnd;
+        backbuffer_count_ = std::clamp<uint32_t>(backbuffer_count, 2, kMaxBackBufferCount);
+        frame_latency_ = std::clamp<UINT>(frame_latency, 1, backbuffer_count_);
+        present_duration_ = present_duration;
+        exclusive_fullscreen_ = exclusive_fullscreen;
         if (!CreateDevice(error)) return false;
         if (!CreateSwapChain(error)) return false;
         if (!CreateTargets(error)) return false;
@@ -467,6 +559,7 @@ public:
     {
         WaitForGpu();
         frame_latency_waitable_ = nullptr;
+        slot_textures_.clear();
         textures_.clear();
         for (auto& buffer : backbuffers_)
             buffer.Reset();
@@ -500,34 +593,148 @@ public:
         std::fill(std::begin(frame_fence_values_), std::end(frame_fence_values_), 0);
 
         HRESULT hr = swapchain_->ResizeBuffers(
-            kBackBufferCount,
+            backbuffer_count_,
             width,
             height,
             DXGI_FORMAT_R8G8B8A8_UNORM,
-            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+            kSwapchainFlags);
         if (FAILED(hr))
         {
             error = HresultMessage(L"ResizeBuffers", hr);
             return false;
         }
-        swapchain_->SetMaximumFrameLatency(kSwapchainFrameLatency);
-        frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
+        if (kSwapchainFlags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+        {
+            swapchain_->SetMaximumFrameLatency(frame_latency_);
+            frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
+        }
+        else
+        {
+            frame_latency_waitable_ = nullptr;
+        }
         backbuffer_width_ = width;
         backbuffer_height_ = height;
+        ApplyPresentDuration();
         return CreateRenderTargets(error);
     }
 
-    bool RenderTexture(uint32_t slot_index, const wchar_t* texture_name, uint32_t width, uint32_t height, UINT sync_interval, double& out_present_ms, std::wstring& error)
+    void SetBeforePresentCallback(BeforePresentCallback callback, void* context)
     {
-        out_present_ms = 0.0;
+        before_present_callback_ = callback;
+        before_present_context_ = context;
+    }
+
+    bool PrepareTextureSrv(uint32_t slot_index, const wchar_t* texture_name, std::wstring& error)
+    {
         ComPtr<ID3D12Resource> texture;
         D3D12_GPU_DESCRIPTOR_HANDLE srv {};
+        return EnsureTextureSrv(slot_index, texture_name, texture, srv, error);
+    }
+
+    bool RenderTexture(
+        uint32_t slot_index,
+        const wchar_t* texture_name,
+        uint32_t width,
+        uint32_t height,
+        UINT sync_interval,
+        double& out_present_ms,
+        RenderBreakdown* breakdown,
+        std::wstring& error)
+    {
+        out_present_ms = 0.0;
+        RenderBreakdown local_breakdown {};
+        RenderBreakdown& timing = breakdown ? *breakdown : local_breakdown;
+        ComPtr<ID3D12Resource> texture;
+        D3D12_GPU_DESCRIPTOR_HANDLE srv {};
+        LARGE_INTEGER t0 {};
+        LARGE_INTEGER t1 {};
+        QueryPerformanceCounter(&t0);
         if (!EnsureTextureSrv(slot_index, texture_name, texture, srv, error))
             return false;
+        QueryPerformanceCounter(&t1);
+        timing.bind_ms = TicksToMs(t1.QuadPart - t0.QuadPart);
+
+        return RenderPreparedTexture(slot_index, texture.Get(), srv, width, height, sync_interval, out_present_ms, timing, error);
+    }
+
+    bool RenderCachedSlot(
+        uint32_t slot_index,
+        uint32_t width,
+        uint32_t height,
+        UINT sync_interval,
+        double& out_present_ms,
+        RenderBreakdown* breakdown,
+        std::wstring& error)
+    {
+        out_present_ms = 0.0;
+        RenderBreakdown local_breakdown {};
+        RenderBreakdown& timing = breakdown ? *breakdown : local_breakdown;
+        if (slot_index >= slot_textures_.size() || !slot_textures_[slot_index])
+        {
+            error = L"Cached slot texture is not prebound.";
+            return false;
+        }
+
+        D3D12_GPU_DESCRIPTOR_HANDLE srv = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+        srv.ptr += static_cast<UINT64>(slot_index) * srv_stride_;
+        return RenderPreparedTexture(
+            slot_index,
+            slot_textures_[slot_index].Get(),
+            srv,
+            width,
+            height,
+            sync_interval,
+            out_present_ms,
+            timing,
+            error);
+    }
+
+    bool HasCachedSlot(uint32_t slot_index) const
+    {
+        return slot_index < slot_textures_.size() && slot_textures_[slot_index];
+    }
+
+    bool SharePresentFence(const std::wstring& name, std::wstring& error)
+    {
+        if (!device_ || !fence_)
+        {
+            error = L"D3D12 renderer fence is not initialized.";
+            return false;
+        }
+
+        HANDLE shared_handle = nullptr;
+        HRESULT hr = device_->CreateSharedHandle(fence_.Get(), nullptr, GENERIC_ALL, name.c_str(), &shared_handle);
+        if (FAILED(hr) || !shared_handle)
+        {
+            error = HresultMessage(L"CreateSharedHandle(player present fence)", hr);
+            return false;
+        }
+        CloseHandle(shared_handle);
+        return true;
+    }
+
+private:
+    bool RenderPreparedTexture(
+        uint32_t,
+        ID3D12Resource* texture,
+        D3D12_GPU_DESCRIPTOR_HANDLE srv,
+        uint32_t width,
+        uint32_t height,
+        UINT sync_interval,
+        double& out_present_ms,
+        RenderBreakdown& timing,
+        std::wstring& error)
+    {
+        LARGE_INTEGER t0 {};
+        LARGE_INTEGER t1 {};
 
         const UINT backbuffer_index = swapchain_->GetCurrentBackBufferIndex();
+        QueryPerformanceCounter(&t0);
         WaitForFrame(backbuffer_index);
+        QueryPerformanceCounter(&t1);
+        timing.wait_frame_ms = TicksToMs(t1.QuadPart - t0.QuadPart);
 
+        QueryPerformanceCounter(&t0);
         HRESULT hr = allocators_[backbuffer_index]->Reset();
         if (FAILED(hr))
         {
@@ -543,7 +750,7 @@ public:
 
         D3D12_RESOURCE_BARRIER barriers[2] {
             Transition(backbuffers_[backbuffer_index].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET),
-            Transition(texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+            Transition(texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
         };
         list_->ResourceBarrier(2, barriers);
 
@@ -589,17 +796,29 @@ public:
             return false;
         }
         ID3D12CommandList* lists[] = { list_.Get() };
+        QueryPerformanceCounter(&t1);
+        timing.encode_ms = TicksToMs(t1.QuadPart - t0.QuadPart);
+        QueryPerformanceCounter(&t0);
         queue_->ExecuteCommandLists(1, lists);
+        QueryPerformanceCounter(&t1);
+        timing.execute_ms = TicksToMs(t1.QuadPart - t0.QuadPart);
+        if (before_present_callback_)
+            before_present_callback_(before_present_context_);
         LARGE_INTEGER before {};
         LARGE_INTEGER after {};
         QueryPerformanceCounter(&before);
         swapchain_->Present(sync_interval, 0);
         QueryPerformanceCounter(&after);
         out_present_ms = TicksToMs(after.QuadPart - before.QuadPart);
-        SignalFrame(backbuffer_index);
+        timing.present_ms = out_present_ms;
+        QueryPerformanceCounter(&t0);
+        timing.signal_value = SignalFrame(backbuffer_index);
+        QueryPerformanceCounter(&t1);
+        timing.signal_ms = TicksToMs(t1.QuadPart - t0.QuadPart);
         return true;
     }
 
+public:
     bool IsReady() const
     {
         return device_ && swapchain_ && pipeline_;
@@ -658,7 +877,18 @@ private:
 
         D3D12_COMMAND_QUEUE_DESC queue_desc {};
         queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME;
         hr = device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue_.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+            hr = device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue_.GetAddressOf()));
+        }
+        if (FAILED(hr))
+        {
+            queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            hr = device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue_.GetAddressOf()));
+        }
         if (FAILED(hr))
         {
             error = HresultMessage(L"CreateCommandQueue", hr);
@@ -677,9 +907,9 @@ private:
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        desc.BufferCount = kBackBufferCount;
+        desc.BufferCount = backbuffer_count_;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-        desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        desc.Flags = kSwapchainFlags;
 
         ComPtr<IDXGISwapChain1> swapchain1;
         HRESULT hr = factory_->CreateSwapChainForHwnd(queue_.Get(), hwnd_, &desc, nullptr, nullptr, swapchain1.GetAddressOf());
@@ -689,18 +919,38 @@ private:
             return false;
         }
         swapchain1.As(&swapchain_);
-        swapchain_->SetMaximumFrameLatency(kSwapchainFrameLatency);
-        frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
+        if (kSwapchainFlags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+        {
+            swapchain_->SetMaximumFrameLatency(frame_latency_);
+            frame_latency_waitable_ = swapchain_->GetFrameLatencyWaitableObject();
+        }
+        else
+        {
+            frame_latency_waitable_ = nullptr;
+        }
+        ApplyPresentDuration();
+        if (exclusive_fullscreen_)
+            swapchain_->SetFullscreenState(TRUE, nullptr);
         backbuffer_width_ = desc.Width;
         backbuffer_height_ = desc.Height;
         return true;
+    }
+
+    void ApplyPresentDuration()
+    {
+        if (!swapchain_ || present_duration_ == 0)
+            return;
+
+        ComPtr<IDXGISwapChainMedia> media;
+        if (SUCCEEDED(swapchain_.As(&media)) && media)
+            media->SetPresentDuration(present_duration_);
     }
 
     bool CreateRenderTargets(std::wstring& error)
     {
         D3D12_DESCRIPTOR_HEAP_DESC rtv_desc {};
         rtv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-        rtv_desc.NumDescriptors = kBackBufferCount;
+        rtv_desc.NumDescriptors = backbuffer_count_;
         HRESULT hr = device_->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(rtv_heap_.GetAddressOf()));
         if (FAILED(hr))
         {
@@ -709,7 +959,7 @@ private:
         }
         rtv_stride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
 
-        for (UINT i = 0; i < kBackBufferCount; ++i)
+        for (UINT i = 0; i < backbuffer_count_; ++i)
         {
             hr = swapchain_->GetBuffer(i, IID_PPV_ARGS(backbuffers_[i].GetAddressOf()));
             if (FAILED(hr))
@@ -739,8 +989,9 @@ private:
         }
         srv_stride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         srv_names_.assign(dwab_stream::kMaxSlots, std::wstring());
+        slot_textures_.assign(dwab_stream::kMaxSlots, ComPtr<ID3D12Resource>());
 
-        for (UINT i = 0; i < kBackBufferCount; ++i)
+        for (UINT i = 0; i < backbuffer_count_; ++i)
         {
             hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocators_[i].GetAddressOf()));
             if (FAILED(hr))
@@ -872,7 +1123,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     bool CreateSync(std::wstring& error)
     {
-        HRESULT hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence_.GetAddressOf()));
+        HRESULT hr = device_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(fence_.GetAddressOf()));
         if (FAILED(hr))
         {
             error = HresultMessage(L"CreateFence", hr);
@@ -936,6 +1187,8 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
         if (slot_index >= srv_names_.size())
             srv_names_.resize(dwab_stream::kMaxSlots);
+        if (slot_index >= slot_textures_.size())
+            slot_textures_.resize(dwab_stream::kMaxSlots);
 
         if (srv_names_[slot_index] != texture_name)
         {
@@ -950,6 +1203,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             device_->CreateShaderResourceView(out_texture.Get(), &srv_desc, cpu);
             srv_names_[slot_index] = texture_name;
         }
+        slot_textures_[slot_index] = out_texture;
 
         out_srv = srv_heap_->GetGPUDescriptorHandleForHeapStart();
         out_srv.ptr += static_cast<UINT64>(slot_index) * srv_stride_;
@@ -979,7 +1233,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     void WaitForFrame(UINT backbuffer_index)
     {
-        if (!fence_ || backbuffer_index >= kBackBufferCount)
+        if (!fence_ || backbuffer_index >= backbuffer_count_)
             return;
         const uint64_t value = frame_fence_values_[backbuffer_index];
         if (value == 0 || fence_->GetCompletedValue() >= value)
@@ -988,13 +1242,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         WaitForSingleObject(fence_event_, INFINITE);
     }
 
-    void SignalFrame(UINT backbuffer_index)
+    uint64_t SignalFrame(UINT backbuffer_index)
     {
-        if (!queue_ || !fence_ || backbuffer_index >= kBackBufferCount)
-            return;
+        if (!queue_ || !fence_ || backbuffer_index >= backbuffer_count_)
+            return 0;
         const uint64_t value = ++fence_value_;
         if (SUCCEEDED(queue_->Signal(fence_.Get(), value)))
+        {
             frame_fence_values_[backbuffer_index] = value;
+            return value;
+        }
+        return 0;
     }
 
     HWND hwnd_ = nullptr;
@@ -1004,23 +1262,30 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     ComPtr<IDXGISwapChain3> swapchain_;
     ComPtr<ID3D12DescriptorHeap> rtv_heap_;
     ComPtr<ID3D12DescriptorHeap> srv_heap_;
-    ComPtr<ID3D12CommandAllocator> allocators_[kBackBufferCount];
+    ComPtr<ID3D12CommandAllocator> allocators_[kMaxBackBufferCount];
     ComPtr<ID3D12GraphicsCommandList> list_;
     ComPtr<ID3D12RootSignature> root_signature_;
     ComPtr<ID3D12PipelineState> pipeline_;
     ComPtr<ID3D12Fence> fence_;
-    ComPtr<ID3D12Resource> backbuffers_[kBackBufferCount];
+    ComPtr<ID3D12Resource> backbuffers_[kMaxBackBufferCount];
     std::map<std::wstring, ComPtr<ID3D12Resource>> textures_;
     std::vector<std::wstring> srv_names_;
+    std::vector<ComPtr<ID3D12Resource>> slot_textures_;
     UINT rtv_stride_ = 0;
     UINT srv_stride_ = 0;
     UINT backbuffer_width_ = 0;
     UINT backbuffer_height_ = 0;
     uint64_t fence_value_ = 0;
-    uint64_t frame_fence_values_[kBackBufferCount] {};
+    uint32_t backbuffer_count_ = kDefaultBackBufferCount;
+    UINT frame_latency_ = kDefaultSwapchainFrameLatency;
+    UINT present_duration_ = 1;
+    bool exclusive_fullscreen_ = false;
+    uint64_t frame_fence_values_[kMaxBackBufferCount] {};
     HANDLE fence_event_ = nullptr;
     HANDLE frame_latency_waitable_ = nullptr;
     LARGE_INTEGER qpc_frequency_ {};
+    BeforePresentCallback before_present_callback_ = nullptr;
+    void* before_present_context_ = nullptr;
 };
 
 struct PresentSample
@@ -1028,6 +1293,8 @@ struct PresentSample
     uint32_t frame = 0;
     double present_ms = 0.0;
     double frame_ms = 0.0;
+    uint32_t visual_drop = 0;
+    uint32_t hard_drop = 0;
     uint32_t miss = 0;
     uint32_t resident = 0;
     uint64_t uploads = 0;
@@ -1037,6 +1304,11 @@ struct PresentSample
     double wait_latency_ms = 0.0;
     double lookup_ms = 0.0;
     double render_ms = 0.0;
+    double bind_ms = 0.0;
+    double wait_backbuffer_ms = 0.0;
+    double encode_ms = 0.0;
+    double execute_ms = 0.0;
+    double signal_ms = 0.0;
     uint32_t held = 0;
 };
 
@@ -1046,6 +1318,8 @@ struct PresentStats
     LARGE_INTEGER last_frame {};
     uint64_t frames = 0;
     uint64_t slow_frames = 0;
+    uint64_t visual_drop_frames = 0;
+    uint64_t hard_drop_frames = 0;
     uint64_t jitter_frames = 0;
     uint64_t missed_frames = 0;
     uint64_t held_frames = 0;
@@ -1061,6 +1335,8 @@ struct PresentStats
         QueryPerformanceCounter(&last_frame);
         frames = 0;
         slow_frames = 0;
+        visual_drop_frames = 0;
+        hard_drop_frames = 0;
         jitter_frames = 0;
         missed_frames = 0;
         held_frames = 0;
@@ -1094,21 +1370,30 @@ struct PresentStats
         double wait_latency_ms,
         double lookup_ms,
         double render_ms,
-        bool held = false)
+        bool held = false,
+        RenderBreakdown breakdown = {})
     {
         LARGE_INTEGER now {};
         QueryPerformanceCounter(&now);
         const double frame_ms = TicksToMs(now.QuadPart - last_frame.QuadPart);
         last_frame = now;
+        const bool visual_drop = held || std::abs(frame_ms - target_ms) > 0.75;
+        const bool hard_drop = held || frame_ms > target_ms * 1.5;
         if (presented)
         {
             ++frames;
             last_present_ms = present_ms;
             max_frame_ms = std::max(max_frame_ms, frame_ms);
-            if (frame_ms > target_ms + 1.0)
+            if (visual_drop)
+            {
+                ++visual_drop_frames;
                 ++jitter_frames;
-            if (held || frame_ms > target_ms * 1.5)
+            }
+            if (hard_drop)
+            {
+                ++hard_drop_frames;
                 ++slow_frames;
+            }
             measured_fps = frame_ms > 0.0 ? 1000.0 / frame_ms : 0.0;
             if (held)
                 ++held_frames;
@@ -1116,6 +1401,8 @@ struct PresentStats
         else
         {
             ++missed_frames;
+            ++visual_drop_frames;
+            ++hard_drop_frames;
             ++slow_frames;
         }
 
@@ -1125,6 +1412,8 @@ struct PresentStats
                 static_cast<uint32_t>(std::max(0, frame)),
                 present_ms,
                 frame_ms,
+                visual_drop ? 1u : 0u,
+                hard_drop ? 1u : 0u,
                 presented ? 0u : 1u,
                 stream ? static_cast<uint32_t>(std::max<int32_t>(0, stream->resident_count)) : 0u,
                 stream ? stream->uploads : 0u,
@@ -1134,10 +1423,22 @@ struct PresentStats
                 wait_latency_ms,
                 lookup_ms,
                 render_ms,
+                breakdown.bind_ms,
+                breakdown.wait_frame_ms,
+                breakdown.encode_ms,
+                breakdown.execute_ms,
+                breakdown.signal_ms,
                 held ? 1u : 0u
             });
         }
     }
+};
+
+struct CachedPlaybackFrame
+{
+    int frame = 0;
+    int slot = -1;
+    dwab_stream::SlotState slot_state {};
 };
 
 struct App
@@ -1158,9 +1459,24 @@ struct App
     uint32_t protected_slot_cursor = 0;
     double last_wait_latency_ms = 0.0;
     bool last_presented = true;
+    std::vector<CachedPlaybackFrame> cache_only_frames;
+    size_t cache_only_index = 0;
+    int pending_producer_frame = -1;
+    bool permit_before_present = false;
 };
 
 App* g_app = nullptr;
+
+void PermitPendingProducerUploadBeforePresent(void* context)
+{
+    App* app = static_cast<App*>(context);
+    if (!app || !app->permit_before_present || !app->stream.shared || app->pending_producer_frame < 0)
+        return;
+
+    RequestFrame(*app->stream.shared, app->pending_producer_frame);
+    PermitProducerUploads(*app->stream.shared, 1);
+    app->pending_producer_frame = -1;
+}
 
 void RebuildFrameSlotCache()
 {
@@ -1234,6 +1550,83 @@ bool ReadLiveReadySlot(int slot_index, int frame, dwab_stream::SlotState& out_sl
     return true;
 }
 
+void CacheLiveSlot(int slot_index, const dwab_stream::SlotState& slot)
+{
+    if (!g_app || slot_index < 0)
+        return;
+    const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
+    if (g_app->frame_to_slot.size() != static_cast<size_t>(total))
+    {
+        g_app->frame_to_slot.assign(total, -1);
+        g_app->frame_to_serial.assign(total, 0);
+    }
+
+    if (slot_index < static_cast<int>(std::min<uint32_t>(g_app->snapshot.slot_count, dwab_stream::kMaxSlots)))
+    {
+        const int old_frame = g_app->snapshot.slots[slot_index].frame_index;
+        if (old_frame >= 0 && old_frame < total &&
+            g_app->frame_to_slot[static_cast<size_t>(old_frame)] == slot_index)
+        {
+            g_app->frame_to_slot[static_cast<size_t>(old_frame)] = -1;
+            g_app->frame_to_serial[static_cast<size_t>(old_frame)] = 0;
+        }
+        g_app->snapshot.slots[slot_index] = slot;
+    }
+
+    if (slot.frame_index >= 0 && slot.frame_index < total)
+    {
+        g_app->frame_to_slot[static_cast<size_t>(slot.frame_index)] = slot_index;
+        g_app->frame_to_serial[static_cast<size_t>(slot.frame_index)] = slot.upload_serial;
+    }
+}
+
+int FindLiveReadySlotAndCache(int frame, dwab_stream::SlotState& out_slot, int timeout_ms)
+{
+    if (!g_app || !g_app->stream.shared)
+        return -1;
+
+    const auto started = std::chrono::steady_clock::now();
+    const auto* shared = g_app->stream.shared;
+    while (true)
+    {
+        const uint64_t before = shared->present_serial;
+        if ((before & 1ull) == 0)
+        {
+            const uint32_t slot_count = std::min<uint32_t>(shared->slot_count, dwab_stream::kMaxSlots);
+            int found_slot = -1;
+            dwab_stream::SlotState found_state {};
+            for (uint32_t i = 0; i < slot_count; ++i)
+            {
+                const auto slot = shared->slots[i];
+                if (slot.ready && slot.frame_index == frame && slot.shared_texture_name[0])
+                {
+                    found_slot = static_cast<int>(i);
+                    found_state = slot;
+                    break;
+                }
+            }
+            MemoryBarrier();
+            const uint64_t after = shared->present_serial;
+            if (before == after && (after & 1ull) == 0)
+            {
+                if (found_slot >= 0)
+                {
+                    out_slot = found_state;
+                    CacheLiveSlot(found_slot, found_state);
+                }
+                return found_slot;
+            }
+        }
+
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count() > timeout_ms)
+        {
+            return -1;
+        }
+        Sleep(0);
+    }
+}
+
 bool RefreshSnapshotAndCache(int timeout_ms)
 {
     if (!g_app || !g_app->stream.shared)
@@ -1244,6 +1637,35 @@ bool RefreshSnapshotAndCache(int timeout_ms)
     return true;
 }
 
+int PrebindSharedTextureSlots()
+{
+    if (!g_app || !g_app->stream.shared)
+        return 0;
+
+    dwab_stream::SharedState snapshot {};
+    if (!ReadStableSnapshot(g_app->stream.shared, snapshot, 1000))
+        return 0;
+
+    const uint32_t slot_count = std::min<uint32_t>(snapshot.slot_count, dwab_stream::kMaxSlots);
+    int bound = 0;
+    for (uint32_t i = 0; i < slot_count; ++i)
+    {
+        const wchar_t* name = snapshot.slots[i].shared_texture_name;
+        if (!name[0])
+            continue;
+
+        std::wstring error;
+        if (!g_app->renderer.PrepareTextureSrv(i, name, error))
+        {
+            std::wcerr << L"slot prebind failed slot=" << i << L": " << error << L"\n";
+            continue;
+        }
+        ++bound;
+    }
+    std::wcout << L"prebound shared texture slots=" << bound << L"/" << slot_count << L"\n";
+    return bound;
+}
+
 void ProtectSlotForPlayback(int slot)
 {
     if (!g_app || !g_app->stream.shared || slot < 0)
@@ -1251,6 +1673,55 @@ void ProtectSlotForPlayback(int slot)
     const uint32_t index = g_app->protected_slot_cursor++ % dwab_stream::kProtectedSlots;
     g_app->stream.shared->protected_slots[index] = slot;
     MemoryBarrier();
+}
+
+bool RenderCachedFrameSlot(int frame, int slot, bool held = false)
+{
+    if (!g_app || !g_app->stream.shared)
+        return false;
+    if (slot < 0)
+    {
+        ++g_app->misses;
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, 0.0, 0.0, held);
+        return false;
+    }
+
+    LARGE_INTEGER render_started {};
+    LARGE_INTEGER render_finished {};
+    QueryPerformanceCounter(&render_started);
+
+    std::wstring error;
+    double present_ms = 0.0;
+    RenderBreakdown breakdown {};
+    const uint32_t render_slot = static_cast<uint32_t>(slot);
+    ProtectSlotForPlayback(slot);
+    const bool render_ok = g_app->renderer.RenderCachedSlot(
+        render_slot,
+        g_app->snapshot.width,
+        g_app->snapshot.height,
+        g_app->options.sync_interval,
+        present_ms,
+        &breakdown,
+        error);
+
+    QueryPerformanceCounter(&render_finished);
+    const double render_ms = g_app->present_stats.TicksToMs(render_finished.QuadPart - render_started.QuadPart);
+    if (!render_ok)
+    {
+        ++g_app->misses;
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, 0.0, render_ms, held, breakdown);
+        std::wcerr << L"cached render failed frame=" << frame << L" slot=" << slot << L": " << error << L"\n";
+        return false;
+    }
+
+    g_app->current_frame = frame;
+    if (breakdown.signal_value != 0 && render_slot < dwab_stream::kMaxSlots)
+    {
+        g_app->stream.shared->slot_present_fence_values[render_slot] = breakdown.signal_value;
+        MemoryBarrier();
+    }
+    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, 0.0, render_ms, held, breakdown);
+    return true;
 }
 
 bool RenderFrame(int frame, bool update_stream_request = true, bool held = false)
@@ -1270,10 +1741,14 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
         slot = -1;
     if (slot < 0)
     {
-        RefreshSnapshotAndCache(0);
-        slot = CachedReadySlot(frame);
-        if (slot >= 0 && !ReadLiveReadySlot(slot, frame, slot_state))
-            slot = -1;
+        slot = FindLiveReadySlotAndCache(frame, slot_state, 1);
+        if (slot < 0)
+        {
+            RefreshSnapshotAndCache(0);
+            slot = CachedReadySlot(frame);
+            if (slot >= 0 && !ReadLiveReadySlot(slot, frame, slot_state))
+                slot = -1;
+        }
     }
     if (slot < 0)
     {
@@ -1287,16 +1762,35 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
 
     std::wstring error;
     double present_ms = 0.0;
+    RenderBreakdown breakdown {};
     ProtectSlotForPlayback(slot);
     QueryPerformanceCounter(&render_started);
-    if (!g_app->renderer.RenderTexture(
-            static_cast<uint32_t>(slot),
+    const uint32_t render_slot = static_cast<uint32_t>(slot);
+    bool render_ok = false;
+    if (g_app->renderer.HasCachedSlot(render_slot))
+    {
+        render_ok = g_app->renderer.RenderCachedSlot(
+            render_slot,
+            g_app->snapshot.width,
+            g_app->snapshot.height,
+            g_app->options.sync_interval,
+            present_ms,
+            &breakdown,
+            error);
+    }
+    else
+    {
+        render_ok = g_app->renderer.RenderTexture(
+            render_slot,
             slot_state.shared_texture_name,
             g_app->snapshot.width,
             g_app->snapshot.height,
             g_app->options.sync_interval,
             present_ms,
-            error))
+            &breakdown,
+            error);
+    }
+    if (!render_ok)
     {
         ++g_app->misses;
         QueryPerformanceCounter(&render_finished);
@@ -1311,7 +1805,96 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
     const double lookup_ms = g_app->present_stats.TicksToMs(render_started.QuadPart - lookup_started.QuadPart);
     const double render_ms = g_app->present_stats.TicksToMs(render_finished.QuadPart - render_started.QuadPart);
     g_app->current_frame = frame;
-    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held);
+    if (breakdown.signal_value != 0 && static_cast<uint32_t>(slot) < dwab_stream::kMaxSlots)
+    {
+        g_app->stream.shared->slot_present_fence_values[static_cast<uint32_t>(slot)] = breakdown.signal_value;
+        MemoryBarrier();
+    }
+    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held, breakdown);
+    return true;
+}
+
+int BuildCacheOnlyPlaybackCache()
+{
+    if (!g_app || !g_app->stream.shared)
+        return 0;
+
+    RefreshSnapshotAndCache(1000);
+    g_app->cache_only_frames.clear();
+    g_app->cache_only_index = 0;
+
+    const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
+    const int max_run = std::min<int>(
+        total,
+        std::max<int>(1, std::min<uint32_t>(g_app->snapshot.slot_count, dwab_stream::kMaxSlots)));
+    for (int offset = 0; offset < max_run; ++offset)
+    {
+        const int frame = WrapFrame(g_app->current_frame + offset, total);
+        const int slot = CachedReadySlot(frame);
+        if (slot < 0)
+            break;
+
+        dwab_stream::SlotState slot_state {};
+        if (!ReadLiveReadySlot(slot, frame, slot_state))
+            break;
+
+        std::wstring error;
+        if (!g_app->renderer.PrepareTextureSrv(static_cast<uint32_t>(slot), slot_state.shared_texture_name, error))
+        {
+            std::wcerr << L"cache prebind failed frame=" << frame << L" slot=" << slot << L": " << error << L"\n";
+            break;
+        }
+
+        g_app->cache_only_frames.push_back(CachedPlaybackFrame { frame, slot, slot_state });
+    }
+
+    std::wcout << L"cache-only runway frames=" << g_app->cache_only_frames.size()
+               << L" startFrame=" << g_app->current_frame
+               << L" resident=" << g_app->snapshot.resident_count
+               << L" slots=" << g_app->snapshot.slot_count
+               << L"\n";
+    return static_cast<int>(g_app->cache_only_frames.size());
+}
+
+bool RenderCacheOnlyFrame(size_t cache_index, bool held = false)
+{
+    if (!g_app || cache_index >= g_app->cache_only_frames.size())
+        return false;
+
+    const CachedPlaybackFrame& cached = g_app->cache_only_frames[cache_index];
+    LARGE_INTEGER render_started {};
+    LARGE_INTEGER render_finished {};
+    QueryPerformanceCounter(&render_started);
+
+    std::wstring error;
+    double present_ms = 0.0;
+    RenderBreakdown breakdown {};
+    const bool ok = g_app->renderer.RenderCachedSlot(
+        static_cast<uint32_t>(cached.slot),
+        g_app->snapshot.width,
+        g_app->snapshot.height,
+        g_app->options.sync_interval,
+        present_ms,
+        &breakdown,
+        error);
+
+    QueryPerformanceCounter(&render_finished);
+    const double render_ms = g_app->present_stats.TicksToMs(render_finished.QuadPart - render_started.QuadPart);
+    if (!ok)
+    {
+        ++g_app->misses;
+        g_app->present_stats.Record(cached.frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), &g_app->snapshot, 0.0, 0.0, render_ms, held, breakdown);
+        std::wcerr << L"cache-only render failed frame=" << cached.frame << L" slot=" << cached.slot << L": " << error << L"\n";
+        return false;
+    }
+
+    g_app->current_frame = cached.frame;
+    if (breakdown.signal_value != 0 && cached.slot >= 0 && static_cast<uint32_t>(cached.slot) < dwab_stream::kMaxSlots)
+    {
+        g_app->stream.shared->slot_present_fence_values[static_cast<uint32_t>(cached.slot)] = breakdown.signal_value;
+        MemoryBarrier();
+    }
+    g_app->present_stats.Record(cached.frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), &g_app->snapshot, 0.0, 0.0, render_ms, held, breakdown);
     return true;
 }
 
@@ -1319,6 +1902,11 @@ void RenderCurrentFrame()
 {
     if (!g_app)
         return;
+    if (g_app->options.cache_only && !g_app->cache_only_frames.empty())
+    {
+        RenderCacheOnlyFrame(g_app->cache_only_index);
+        return;
+    }
     RenderFrame(g_app->current_frame);
 }
 
@@ -1331,6 +1919,7 @@ void UpdateTitle(HWND hwnd)
           << L"  " << (g_app->playing ? L"playing" : L"paused")
           << L"  fps " << static_cast<int>(g_app->present_stats.measured_fps + 0.5)
           << L"  pdrops " << g_app->present_stats.slow_frames
+          << L"  vdrops " << g_app->present_stats.visual_drop_frames
           << L"  jitter " << g_app->present_stats.jitter_frames
           << L"  max " << static_cast<int>(g_app->present_stats.max_frame_ms + 0.5) << L"ms"
           << L"  fmt " << TextureFormatName(g_app->snapshot.texture_format)
@@ -1349,7 +1938,7 @@ void WritePresentLog()
     std::ofstream log(g_app->options.present_log_path, std::ios::binary);
     if (!log)
         return;
-    log << "sample,frame,presentMs,frameMs,miss,held,resident,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs\n";
+    log << "sample,frame,presentMs,frameMs,visualDrop,hardDrop,miss,held,resident,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs,bindMs,waitBackbufferMs,encodeMs,executeMs,signalMs\n";
     for (size_t i = 0; i < g_app->present_stats.samples.size(); ++i)
     {
         const auto& sample = g_app->present_stats.samples[i];
@@ -1357,6 +1946,8 @@ void WritePresentLog()
             << sample.frame << ','
             << sample.present_ms << ','
             << sample.frame_ms << ','
+            << sample.visual_drop << ','
+            << sample.hard_drop << ','
             << sample.miss << ','
             << sample.held << ','
             << sample.resident << ','
@@ -1366,7 +1957,12 @@ void WritePresentLog()
             << sample.upload_ms << ','
             << sample.wait_latency_ms << ','
             << sample.lookup_ms << ','
-            << sample.render_ms << '\n';
+            << sample.render_ms << ','
+            << sample.bind_ms << ','
+            << sample.wait_backbuffer_ms << ','
+            << sample.encode_ms << ','
+            << sample.execute_ms << ','
+            << sample.signal_ms << '\n';
     }
 }
 
@@ -1376,6 +1972,8 @@ void PrintPresentSummary()
         return;
     std::wcout << L"summary frames=" << g_app->present_stats.frames
                << L" pdrops=" << g_app->present_stats.slow_frames
+               << L" vdrops=" << g_app->present_stats.visual_drop_frames
+               << L" hdrops=" << g_app->present_stats.hard_drop_frames
                << L" jitter=" << g_app->present_stats.jitter_frames
                << L" held=" << g_app->present_stats.held_frames
                << L" misses=" << g_app->present_stats.missed_frames
@@ -1404,12 +2002,24 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         }
         if (wparam == VK_RIGHT)
         {
+            if (g_app->options.cache_only && !g_app->cache_only_frames.empty())
+            {
+                g_app->cache_only_index = (g_app->cache_only_index + 1) % g_app->cache_only_frames.size();
+                RenderCacheOnlyFrame(g_app->cache_only_index);
+                return 0;
+            }
             const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
             RenderFrame(WrapFrame(g_app->current_frame + 1, total));
             return 0;
         }
         if (wparam == VK_LEFT)
         {
+            if (g_app->options.cache_only && !g_app->cache_only_frames.empty())
+            {
+                g_app->cache_only_index = (g_app->cache_only_index + g_app->cache_only_frames.size() - 1) % g_app->cache_only_frames.size();
+                RenderCacheOnlyFrame(g_app->cache_only_index);
+                return 0;
+            }
             const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
             RenderFrame(WrapFrame(g_app->current_frame - 1, total));
             return 0;
@@ -1482,15 +2092,35 @@ int wmain(int argc, wchar_t** argv)
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
 
+    DWORD window_style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+    int window_x = CW_USEDEFAULT;
+    int window_y = CW_USEDEFAULT;
+    int window_width = 1280;
+    int window_height = 720;
+    if (app.options.fullscreen)
+    {
+        MONITORINFO monitor_info {};
+        monitor_info.cbSize = sizeof(monitor_info);
+        HMONITOR monitor = MonitorFromPoint(POINT { 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+        if (GetMonitorInfoW(monitor, &monitor_info))
+        {
+            window_style = WS_POPUP | WS_VISIBLE;
+            window_x = monitor_info.rcMonitor.left;
+            window_y = monitor_info.rcMonitor.top;
+            window_width = monitor_info.rcMonitor.right - monitor_info.rcMonitor.left;
+            window_height = monitor_info.rcMonitor.bottom - monitor_info.rcMonitor.top;
+        }
+    }
+
     HWND hwnd = CreateWindowExW(
-        0,
+        app.options.fullscreen ? WS_EX_TOPMOST : 0,
         wc.lpszClassName,
         L"D3D12 Sidecar Minimal Player",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        1280,
-        720,
+        window_style,
+        window_x,
+        window_y,
+        window_width,
+        window_height,
         nullptr,
         nullptr,
         wc.hInstance,
@@ -1501,10 +2131,28 @@ int wmain(int argc, wchar_t** argv)
         return 4;
     }
 
-    if (!app.renderer.Initialize(hwnd, error))
+    if (!app.renderer.Initialize(
+            hwnd,
+            app.options.backbuffer_count,
+            app.options.frame_latency,
+            app.options.present_duration,
+            app.options.exclusive,
+            error))
     {
         std::wcerr << error << L"\n";
         return 5;
+    }
+    app.renderer.SetBeforePresentCallback(PermitPendingProducerUploadBeforePresent, &app);
+    const std::wstring present_fence_name = MakePresentFenceName();
+    if (!app.renderer.SharePresentFence(present_fence_name, error))
+    {
+        std::wcerr << L"present fence share failed: " << error << L"\n";
+    }
+    else
+    {
+        CopyWideTruncated(app.stream.shared->present_fence_name, dwab_stream::kMaxNameChars, present_fence_name);
+        MemoryBarrier();
+        std::wcout << L"shared player present fence=" << present_fence_name << L"\n";
     }
 
     MSG msg {};
@@ -1528,7 +2176,7 @@ int wmain(int argc, wchar_t** argv)
             1,
             std::min<int>(
                 static_cast<int>(app.snapshot.frame_count),
-                std::max<int>(static_cast<int>(app.snapshot.active_window), static_cast<int>(app.snapshot.slot_count) - 4)));
+                std::max<int>(1, static_cast<int>(app.snapshot.active_window))));
         const int ready_count = CountContiguousReady(app.snapshot, 0, full_warmup_target);
         const auto now = std::chrono::steady_clock::now();
         const double sample_seconds = std::chrono::duration<double>(now - last_warmup_sample).count();
@@ -1559,6 +2207,7 @@ int wmain(int argc, wchar_t** argv)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     RefreshSnapshotAndCache(1000);
+    PrebindSharedTextureSlots();
     if (app.quit)
     {
         app.renderer.Shutdown();
@@ -1568,6 +2217,28 @@ int wmain(int argc, wchar_t** argv)
             AvRevertMmThreadCharacteristics(avrt_handle);
         timeEndPeriod(1);
         return 0;
+    }
+
+    if (app.options.cache_only)
+    {
+        const int cached_frames = BuildCacheOnlyPlaybackCache();
+        if (cached_frames <= 0)
+        {
+            std::wcerr << L"cache-only mode has no contiguous resident frames to play.\n";
+            app.renderer.Shutdown();
+            if (app.sidecar.process)
+                TerminateProcess(app.sidecar.process, 0);
+            if (avrt_handle)
+                AvRevertMmThreadCharacteristics(avrt_handle);
+            timeEndPeriod(1);
+            return 6;
+        }
+        if (app.sidecar.process)
+        {
+            TerminateProcess(app.sidecar.process, 0);
+            WaitForSingleObject(app.sidecar.process, 2000);
+            std::wcout << L"cache-only sidecar stopped after prebinding immutable texture cache\n";
+        }
     }
 
     RenderCurrentFrame();
@@ -1586,68 +2257,123 @@ int wmain(int argc, wchar_t** argv)
         }
 
         const auto now = std::chrono::steady_clock::now();
-        if (now >= next_snapshot)
+        if (!app.playing && now >= next_snapshot)
         {
             RefreshSnapshotAndCache(0);
-            next_snapshot = now + (app.playing ? std::chrono::milliseconds(2000) : std::chrono::milliseconds(100));
+            next_snapshot = now + std::chrono::milliseconds(100);
         }
 
         if (app.playing)
         {
-            const int total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
-            const int next_frame = WrapFrame(app.current_frame + 1, total);
-            bool next_ready = CachedReadySlot(next_frame) >= 0;
-            if (!next_ready)
+            if (app.options.cache_only && !app.cache_only_frames.empty())
             {
-                RefreshSnapshotAndCache(0);
-                next_ready = CachedReadySlot(next_frame) >= 0;
-            }
-            RequestFrame(*app.stream.shared, next_frame);
-            if (app.options.software_pace)
-            {
-                auto pace_now = std::chrono::steady_clock::now();
-                if (pace_now < next_present_time)
+                if (app.options.software_pace)
                 {
-                    const auto remaining = next_present_time - pace_now;
-                    if (remaining > std::chrono::milliseconds(2))
-                        std::this_thread::sleep_for(remaining - std::chrono::milliseconds(1));
-                    while (std::chrono::steady_clock::now() < next_present_time)
-                        Sleep(0);
+                    auto pace_now = std::chrono::steady_clock::now();
+                    if (pace_now < next_present_time)
+                    {
+                        const auto remaining = next_present_time - pace_now;
+                        if (remaining > std::chrono::milliseconds(2))
+                            std::this_thread::sleep_for(remaining - std::chrono::milliseconds(1));
+                        while (std::chrono::steady_clock::now() < next_present_time)
+                            Sleep(0);
+                    }
                 }
-            }
-            else if (app.options.wait_frame_latency && app.last_presented)
-            {
-                LARGE_INTEGER wait_started {};
-                LARGE_INTEGER wait_finished {};
-                QueryPerformanceCounter(&wait_started);
-                app.renderer.WaitForFrameLatency();
-                QueryPerformanceCounter(&wait_finished);
-                app.last_wait_latency_ms = app.present_stats.TicksToMs(wait_finished.QuadPart - wait_started.QuadPart);
+                else if (app.options.wait_frame_latency && app.last_presented)
+                {
+                    LARGE_INTEGER wait_started {};
+                    LARGE_INTEGER wait_finished {};
+                    QueryPerformanceCounter(&wait_started);
+                    app.renderer.WaitForFrameLatency();
+                    QueryPerformanceCounter(&wait_finished);
+                    app.last_wait_latency_ms = app.present_stats.TicksToMs(wait_finished.QuadPart - wait_started.QuadPart);
+                }
+                else
+                {
+                    app.last_wait_latency_ms = 0.0;
+                }
+
+                const auto frame_start_time = std::chrono::steady_clock::now();
+                app.cache_only_index = (app.cache_only_index + 1) % app.cache_only_frames.size();
+                app.last_presented = RenderCacheOnlyFrame(app.cache_only_index);
+                if (!app.last_presented)
+                {
+                    ++app.underruns;
+                    Sleep(0);
+                }
+                if (app.options.software_pace)
+                {
+                    next_present_time = frame_start_time + frame_duration;
+                    if (std::chrono::steady_clock::now() > next_present_time + std::chrono::milliseconds(100))
+                        next_present_time = std::chrono::steady_clock::now();
+                }
             }
             else
             {
-                app.last_wait_latency_ms = 0.0;
-            }
-            const auto frame_start_time = std::chrono::steady_clock::now();
-            if (!next_ready)
-            {
-                RefreshSnapshotAndCache(0);
-                next_ready = CachedReadySlot(next_frame) >= 0;
-            }
-            const int frame_to_render = next_ready ? next_frame : app.current_frame;
-            app.last_presented = RenderFrame(frame_to_render, next_ready, !next_ready);
-            if (!next_ready)
-                ++app.underruns;
-            if (!app.last_presented)
-            {
-                ++app.underruns;
-                Sleep(0);
-            }
-            if (app.options.software_pace)
-            {
-                next_present_time = frame_start_time + frame_duration;
-                if (std::chrono::steady_clock::now() > next_present_time + std::chrono::milliseconds(100))
-                    next_present_time = std::chrono::steady_clock::now();
+                const int total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
+                const int next_frame = WrapFrame(app.current_frame + 1, total);
+                int next_slot = CachedReadySlot(next_frame);
+                bool next_ready = next_slot >= 0;
+                if (!next_ready)
+                {
+                    dwab_stream::SlotState live_slot {};
+                    next_slot = FindLiveReadySlotAndCache(next_frame, live_slot, 0);
+                    next_ready = next_slot >= 0;
+                }
+                if (app.options.software_pace)
+                {
+                    auto pace_now = std::chrono::steady_clock::now();
+                    if (pace_now < next_present_time)
+                    {
+                        const auto remaining = next_present_time - pace_now;
+                        if (remaining > std::chrono::milliseconds(2))
+                            std::this_thread::sleep_for(remaining - std::chrono::milliseconds(1));
+                        while (std::chrono::steady_clock::now() < next_present_time)
+                            Sleep(0);
+                    }
+                }
+                else if (app.options.wait_frame_latency && app.last_presented)
+                {
+                    LARGE_INTEGER wait_started {};
+                    LARGE_INTEGER wait_finished {};
+                    QueryPerformanceCounter(&wait_started);
+                    app.renderer.WaitForFrameLatency();
+                    QueryPerformanceCounter(&wait_finished);
+                    app.last_wait_latency_ms = app.present_stats.TicksToMs(wait_finished.QuadPart - wait_started.QuadPart);
+                }
+                else
+                {
+                    app.last_wait_latency_ms = 0.0;
+                }
+                const auto frame_start_time = std::chrono::steady_clock::now();
+                const int frame_to_render = next_ready ? next_frame : app.current_frame;
+                const int render_slot = next_ready ? next_slot : CachedReadySlot(app.current_frame);
+                const int producer_frame = next_ready ? WrapFrame(frame_to_render + 1, total) : next_frame;
+                const bool runway_ready = next_ready &&
+                    app.options.producer_runway > 0 &&
+                    CachedReadySlot(WrapFrame(frame_to_render + app.options.producer_runway, total)) >= 0;
+                app.pending_producer_frame = runway_ready ? -1 : producer_frame;
+                app.last_presented = RenderCachedFrameSlot(frame_to_render, render_slot, !next_ready);
+                if (!next_ready)
+                    ++app.underruns;
+                if (!app.last_presented)
+                {
+                    ++app.underruns;
+                    app.pending_producer_frame = -1;
+                    Sleep(0);
+                }
+                else if (!app.permit_before_present && app.pending_producer_frame >= 0)
+                {
+                    RequestFrame(*app.stream.shared, app.pending_producer_frame);
+                    PermitProducerUploads(*app.stream.shared, 1);
+                    app.pending_producer_frame = -1;
+                }
+                if (app.options.software_pace)
+                {
+                    next_present_time = frame_start_time + frame_duration;
+                    if (std::chrono::steady_clock::now() > next_present_time + std::chrono::milliseconds(100))
+                        next_present_time = std::chrono::steady_clock::now();
+                }
             }
         }
         else

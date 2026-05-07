@@ -172,6 +172,12 @@ bool D3D12SharedTextureRing::Initialize(
         if (!ValidateProtocolNameLength(slots_[i].info.shared_name, error))
             return false;
     }
+
+    for (size_t i = 0; i < slots_.size(); ++i)
+    {
+        if (!CreateSlot(i, slots_[i], stream_name_, error))
+            return false;
+    }
     return true;
 }
 
@@ -259,7 +265,13 @@ bool D3D12SharedTextureRing::CreateDevice(std::wstring& error)
 
     D3D12_COMMAND_QUEUE_DESC queue_desc {};
     queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    queue_desc.Priority = -1;
     hr = device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue_.GetAddressOf()));
+    if (FAILED(hr))
+    {
+        queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        hr = device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue_.GetAddressOf()));
+    }
     if (FAILED(hr))
     {
         error = HresultMessage(L"CreateCommandQueue(BC6H)", hr);
@@ -593,6 +605,36 @@ bool D3D12SharedTextureRing::ExecuteAndWait(std::wstring& error)
             return false;
         }
         WaitForSingleObject(fence_event_, INFINITE);
+    }
+    return true;
+}
+
+bool D3D12SharedTextureRing::OpenSharedFenceByName(
+    const std::wstring& name,
+    Microsoft::WRL::ComPtr<ID3D12Fence>& out_fence,
+    std::wstring& error)
+{
+    out_fence.Reset();
+    if (!device_)
+    {
+        error = L"D3D12 device is not initialized for shared fence open.";
+        return false;
+    }
+
+    HANDLE shared_handle = nullptr;
+    HRESULT hr = device_->OpenSharedHandleByName(name.c_str(), GENERIC_ALL, &shared_handle);
+    if (FAILED(hr) || !shared_handle)
+    {
+        error = HresultMessage(L"OpenSharedHandleByName(player fence)", hr);
+        return false;
+    }
+
+    hr = device_->OpenSharedHandle(shared_handle, IID_PPV_ARGS(out_fence.GetAddressOf()));
+    CloseHandle(shared_handle);
+    if (FAILED(hr) || !out_fence)
+    {
+        error = HresultMessage(L"OpenSharedHandle(player fence)", hr);
+        return false;
     }
     return true;
 }

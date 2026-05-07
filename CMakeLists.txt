@@ -48,6 +48,7 @@ function(configure_exr_player_target target_name)
     d3d12
     dxgi
     d3dcompiler
+    avrt
   )
 
   if(EXR_PLAYER_HAS_CUDA)

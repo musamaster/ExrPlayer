@@ -13,10 +13,10 @@ The plugin registers a new Media Framework player instead of forking `ImgMedia`,
 
 ## Streamer Direction
 
-The stable benchmark remains `minimal_player_simple.exe` / `streamer_stress.exe`: playback is a deterministic GPU-resident slot lookup and decode is not allowed to block presentation. `dwab_streamer.exe` is the first process-boundary version of that same pipeline.
+The stable benchmark is now `dwab_d3d12_stream_player.exe` launching `dwab_d3d12_streamer.exe`: playback is a deterministic GPU-resident slot lookup and decode is not allowed to block presentation.
 
-- Producer process: `dwab_streamer.exe` scans the EXR folder, prepares DWAB frames through the CUDA path, uploads into a fixed texture ring, and publishes frame-slot state.
-- Shared manifest: `dwab_stream_protocol.h` exposes stream metadata, current frame, ready slots, counters, and timing through `Local\DwabStream_<Name>`.
+- Producer process: `dwab_d3d12_streamer.exe` scans the EXR folder, prepares DWAB frames through the CUDA path, reconstructs on CUDA, compresses to BC6U, uploads into a fixed D3D12 shared texture ring, and publishes frame-slot state.
+- Shared manifest: `dwab_stream_protocol.h` exposes stream metadata, current frame, ready slots, counters, and timing through `Local\DwabStreamD3D12_v2_<Name>` or the short per-session names used by the player.
 - Receiver probe: `dwab_stream_inspect.exe` validates that a second process can observe stable residency and drop counters without Unreal in the loop.
 - Unreal receiver: the plugin should first attach to the shared manifest, then import D3D12 shared textures/fences so `FetchBestVideoSampleForTimeRange` only maps media time to an already-ready texture.
 
@@ -46,10 +46,10 @@ The plugin should interoperate with the same Unreal systems while keeping our ow
 ## Next Implementation Steps
 
 1. Add an Unreal stream receiver that reads `dwab_stream_protocol.h` shared memory instead of issuing decode requests from Sequencer.
-2. Move the producer from process-local D3D11 textures to D3D12 shared resources plus keyed/shared fences.
-3. Import those shared textures on Unreal's render thread and publish `FDwabMediaTextureSample` instances without per-frame CPU upload.
+2. Import the sidecar's D3D12 shared textures/fences on Unreal's render thread.
+3. Publish `FDwabMediaTextureSample` instances without per-frame CPU upload.
 4. Add nDisplay frame-locked mode using the render frame counter and optional latency.
-5. Keep the old in-process backend as a fallback/debug path only; the standalone minimal player remains the performance benchmark.
+5. Keep the D3D12 sidecar player as the performance benchmark and do not reintroduce an in-process decode dependency for Sequencer playback.
 
 ## Current Plugin State
 
@@ -58,9 +58,9 @@ The plugin now has a deterministic Media Framework shell:
 - Sequence indexing sorts EXRs by trailing frame number.
 - `FDwabMediaPlayer` requests a bounded playback window from Unreal media time and never blocks sample fetch.
 - `FDwabSequenceCache` tracks frame state, request epochs, slot ownership, and resident lookup separately.
-- `IDwabGpuBackend` is the seam for D3D11, D3D12, and CUDA interop.
-- `FDwabRuntimeGpuBackend` dynamically loads `dwab_native_runtime.dll`, decodes with the proven native CUDA-DWAB path on background tasks, uploads linear `PF_FloatRGBA` textures on the render thread, and publishes completed resident textures back to the cache.
-- The current backend still copies CUDA output through CPU half buffers before RHI upload. That is intentionally a first bridge; the next performance step is zero-copy CUDA external memory or CUDA-to-RHI buffer upload.
+- `IDwabGpuBackend` is the seam for direct sidecar texture import and any temporary fallback path.
+- `FDwabExternalStreamReceiver` is the intended direction: read the same shared stream manifest as the minimal D3D12 player, then hand already-resident textures to Media Framework samples.
+- Any in-process decode/upload backend should be treated as debug/fallback only; the stable performance path is the external sidecar.
 
 ## Build Note
 

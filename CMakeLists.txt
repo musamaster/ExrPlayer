@@ -78,30 +78,6 @@ function(configure_exr_player_target target_name)
   )
 endfunction()
 
-add_executable(minimal_player_simple WIN32
-  native_player/src/d3d11_renderer.cpp
-  native_player/src/minimal_player_simple.cpp
-  native_player/src/playback_core.cpp
-  native_player/src/exr_loader.cpp
-  native_player/src/exr_core_loader.cpp
-  native_player/src/sequence_probe.cpp
-)
-configure_exr_player_target(minimal_player_simple)
-
-add_executable(streamer_stress
-  native_player/src/streamer_stress.cpp
-  native_player/src/d3d11_renderer.cpp
-  native_player/src/sequence_probe.cpp
-)
-configure_exr_player_target(streamer_stress)
-
-add_executable(dwab_streamer
-  native_player/src/streamer_stress.cpp
-  native_player/src/d3d11_renderer.cpp
-  native_player/src/sequence_probe.cpp
-)
-configure_exr_player_target(dwab_streamer)
-
 add_executable(dwab_stream_inspect
   native_player/src/dwab_stream_inspect.cpp
 )

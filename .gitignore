@@ -1,7 +1,12 @@
 build*/
+plugin_build/
 vcpkg_installed/
 TestFootage/
 __pycache__/
+*.csv
+*_stdout.txt
+*_stderr.txt
+_codex_*.patch
 *.obj
 *.pdb
 *.ilk
@@ -13,3 +18,13 @@ __pycache__/
 *.user
 *.suo
 .vs/
+unreal_plugins/*/Binaries/
+unreal_plugins/*/Intermediate/
+unreal_plugins/*/Saved/
+native_player/third_party/GPURealTimeBC6H/*.sln
+native_player/third_party/GPURealTimeBC6H/*.vcxproj
+native_player/third_party/GPURealTimeBC6H/*.vcxproj.filters
+native_player/third_party/GPURealTimeBC6H/*.cpp
+native_player/third_party/GPURealTimeBC6H/*.h
+native_player/third_party/GPURealTimeBC6H/bin/*.dds
+native_player/third_party/GPURealTimeBC6H/bin/blit.hlsl

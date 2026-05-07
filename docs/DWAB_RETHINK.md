@@ -23,8 +23,7 @@ It is being shaped around a different assumption:
    current frame, immediate lookahead, reverse scrub window, background fill.
 
 4. `GPU-preferred processing`
-   Current foundation uses CUDA for tonemap/packing when available.
-   The intended next step is CUDA-based DWAB block reconstruction instead of CPU-side full-frame decode.
+   Current foundation uses CUDA for DWAB reconstruction and D3D12 compute for BC6U compression.
 
 5. `Presentation`
    Display should consume already-prepared frame surfaces.
@@ -49,23 +48,21 @@ For realtime playback, the expensive work has to be split and staged:
 - `native_player/src/sequence_probe.*`
   Fast sequence classification, including `DWAB` detection.
 
-- `native_player/src/exr_loader.*`
-  Real OpenEXR native decode path plus CUDA-preferred preview conversion.
+- `native_player/src/cuda_dwab_decoder.*`
+  DWAB prepare/reconstruct path with CUDA reconstruction.
 
-- `native_player/src/main.cpp`
-  Minimal native app shell with folder open, play/pause, timeline, background loading.
+- `native_player/src/dwab_d3d12_streamer.cpp`
+  Sidecar producer that fills a D3D12 shared texture ring.
 
-- `native_player/src/cuda_tonemap.*`
-  First CUDA hook used by default when available.
+- `native_player/src/dwab_d3d12_stream_player.cpp`
+  Minimal presentation app that prebinds shared textures and plays from the GPU-resident ring.
+
+- `native_player/src/d3d12_shared_ring.*`
+  D3D12 shared texture ring plus BC6U compression/upload path.
 
 ## Next Custom-DWAB Steps
 
-1. Replace `InputFile` frame decode with lower-level chunk-driven decode built around `OpenEXRCore`.
-2. Decode directly into GPU-friendly intermediate surfaces instead of CPU preview buffers.
-3. Keep a persistent on-disk sidecar cache for repeated playback sessions.
-4. Add timing instrumentation for:
-   file read
-   chunk parse
-   decode
-   CUDA processing
-   presentation latency
+1. Keep decode/upload isolated in the sidecar process.
+2. Preserve the player hot path as direct texture slot presentation.
+3. Move Unreal integration toward importing the same D3D12 shared texture ring.
+4. Add better display-level cadence instrumentation without perturbing playback.

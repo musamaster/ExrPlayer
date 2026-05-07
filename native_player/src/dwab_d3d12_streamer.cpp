@@ -29,11 +29,11 @@ namespace
 {
 enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4 };
 constexpr int kReservedSlot = -2;
-constexpr int kRingSlots = 1536;
+constexpr int kRingSlots = static_cast<int>(dwab_stream::kMaxSlots);
 constexpr int kDefaultPrepareSlots = 128;
 constexpr int kDefaultPrepareWorkers = 4;
 constexpr int kPlaybackPrepareLead = 96;
-constexpr uint64_t kResidentBudgetPercent = 75;
+constexpr uint64_t kDefaultResidentBudgetPercent = 90;
 constexpr uint64_t kScratchReserveBytes = 768ull * dwab_stream_sizing::kMiB;
 
 struct State
@@ -74,6 +74,7 @@ struct State
     std::wstring stream_name_override;
     D3D12SharedTextureRing::OutputFormat output_format = D3D12SharedTextureRing::OutputFormat::Bc6u;
     int bc6_quality = 1;
+    uint64_t resident_budget_percent = kDefaultResidentBudgetPercent;
 };
 
 State g;
@@ -131,10 +132,16 @@ uint64_t QueryAvailableResidentBudgetBytes()
     if (FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
         return 0;
 
-    const uint64_t target_usage = (info.Budget * kResidentBudgetPercent) / 100ull;
-    if (target_usage <= info.CurrentUsage + kScratchReserveBytes)
-        return std::max<uint64_t>(256ull * dwab_stream_sizing::kMiB, info.Budget / 10ull);
-    return target_usage - info.CurrentUsage - kScratchReserveBytes;
+    if (info.Budget <= info.CurrentUsage)
+        return 0;
+
+    const uint64_t available_bytes = info.Budget - info.CurrentUsage;
+    const uint64_t scratch_reserve = std::min<uint64_t>(kScratchReserveBytes, available_bytes / 4ull);
+    if (available_bytes <= scratch_reserve)
+        return std::max<uint64_t>(128ull * dwab_stream_sizing::kMiB, available_bytes / 2ull);
+
+    const uint64_t usable_available = available_bytes - scratch_reserve;
+    return (usable_available * std::clamp<uint64_t>(g.resident_budget_percent, 1ull, 100ull)) / 100ull;
 }
 
 size_t BudgetedRingSlotCount(
@@ -846,6 +853,10 @@ int wmain(int argc, wchar_t** argv)
         {
             g.chunk_threads = std::clamp(_wtoi(argv[++i]), 1, 128);
         }
+        else if ((arg == L"--vram-budget-percent" || arg == L"--resident-budget-percent") && (i + 1) < argc)
+        {
+            g.resident_budget_percent = static_cast<uint64_t>(std::clamp(_wtoi(argv[++i]), 1, 100));
+        }
         else if (arg == L"--trace-log" && (i + 1) < argc)
         {
             g.trace_log_path = argv[++i];
@@ -867,6 +878,7 @@ int wmain(int argc, wchar_t** argv)
                << L" prepareSlots=" << g.prepare_slots
                << L" prepareAhead=" << g.prepare_ahead_frames
                << L" activeWindow=" << g.active_window_slots
+               << L" vramBudgetPercent=" << g.resident_budget_percent
                << L" parentPid=" << g.parent_pid << L"\n";
 
     if (g.parent_pid != 0)
@@ -932,6 +944,7 @@ int wmain(int argc, wchar_t** argv)
                << L" bc6mode=" << Bc6QualityName()
                << L" estimatedFrameMiB=" << (resident_bytes / dwab_stream_sizing::kMiB)
                << L" residentBudgetMiB=" << (resident_budget / dwab_stream_sizing::kMiB)
+               << L" residentBudgetPercent=" << g.resident_budget_percent
                << L" estimatedProcessMs=" << desired_sizing.estimated_process_ms
                << L" desiredWarmup=" << desired_sizing.warmup_frames
                << L" autoActive=" << (auto_active_window ? L"true" : L"false")

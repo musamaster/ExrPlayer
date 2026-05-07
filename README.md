@@ -37,6 +37,7 @@ Useful flags:
 - `--fullscreen`: borderless fullscreen playback.
 - `--bc6u-normal`: HDR-ready BC6U resident textures.
 - `--active-window 0`: default auto cache sizing from frame count, texture size, and GPU memory budget.
+- `--vram-budget-percent 90`: default sidecar resident cache budget, based on currently available local GPU memory.
 - `--prepare-ahead 0`: default auto prepare runway based on the active window.
 - `--warmup-ms -1`: default auto warmup timeout derived from the dynamic warmup frame count.
 - `--display-transform ocio13-srgb`: default OCIO-generated ACEScg to sRGB display preview. The EXR/BC6U cache remains raw linear; this is only the final viewer pass.
@@ -45,7 +46,7 @@ Useful flags:
 - `--sidecar-trace-log path.csv`: optional decode/upload trace log.
 - `--dxgi-stats`: optional DXGI frame-stat probing when available.
 
-Auto sizing uses the benchmark math from the stable sidecar path: it estimates the producer frame time from resident texture size, computes how many frames must be ready before 60 fps playback can outrun decode, and then clamps the resident ring to the sequence length, protocol limit, and 75% local GPU memory budget.
+Auto sizing uses the benchmark math from the stable sidecar path: it estimates the producer frame time from resident texture size, computes how many frames must be ready before 60 fps playback can outrun decode, and then clamps the resident ring to the sequence length, protocol limit, and the configured local GPU memory budget.
 
 Controls:
 

@@ -12,6 +12,7 @@ constexpr uint64_t kMiB = 1024ull * 1024ull;
 constexpr int kRingGuardSlots = 4;
 constexpr int kDefaultPlaybackFps = 60;
 constexpr int kMinimumRunwayFrames = 120;
+constexpr int kBaselineRunwayFrames = 780;
 constexpr int kPrepareLeadFrames = 128;
 
 // This is the known-good sequence that led us to the ~780-frame runway:
@@ -86,8 +87,25 @@ inline int DynamicWarmupFrames(
     const int safety_frames = deficit_frames > 0
         ? std::max(8, static_cast<int>(std::ceil(static_cast<double>(deficit_frames) * (kWarmupSafetyScale - 1.0))))
         : 0;
-    const int jitter_floor = std::min(total, kMinimumRunwayFrames);
-    return std::clamp(std::max(jitter_floor, deficit_frames + safety_frames), 1, total);
+
+    const uint64_t frame_bytes = EstimateResidentTextureBytes(width, height, format);
+    const uint64_t baseline_bytes = EstimateResidentTextureBytes(
+        kBaselineWidth,
+        kBaselineHeight,
+        dwab_stream::TextureFormat::Bc6u);
+    const double texture_scale = (frame_bytes > 0 && baseline_bytes > 0)
+        ? std::sqrt(static_cast<double>(frame_bytes) / static_cast<double>(baseline_bytes))
+        : 1.0;
+
+    // The deficit math answers "how many frames are needed to catch average
+    // producer lag." High-resolution playback also needs a runway floor for
+    // decode entropy spikes, OS jitter, and loop/seek recovery. Scale that
+    // floor by resident texture footprint, then let the caller clamp by VRAM.
+    const int texture_runway_floor = std::clamp(
+        static_cast<int>(std::lround(static_cast<double>(kBaselineRunwayFrames) * std::max(0.25, texture_scale))),
+        kMinimumRunwayFrames,
+        total);
+    return std::clamp(std::max(texture_runway_floor, deficit_frames + safety_frames), 1, total);
 }
 
 inline PlaybackSizing MakePlaybackSizing(

@@ -123,8 +123,13 @@ inline PlaybackSizing MakePlaybackSizing(
     sizing.estimated_process_ms = EstimateProcessMs(width, height, format);
     sizing.warmup_frames = std::min(DynamicWarmupFrames(total, width, height, format, playback_fps), max_active);
     sizing.active_window_frames = sizing.warmup_frames;
+    // Playback should consume already-resident frames with the producer mostly
+    // silent. Only wake the producer when the runway gets genuinely low; the
+    // old high-watermark behavior promoted future frames while hundreds of
+    // ready frames were still ahead, which caused visible cadence stalls.
+    const int low_watermark = std::max(kMinimumRunwayFrames, playback_fps * 4);
     sizing.producer_runway_frames = std::clamp(
-        static_cast<int>(std::lround(static_cast<double>(sizing.active_window_frames) * 0.78)),
+        low_watermark,
         1,
         sizing.active_window_frames);
     sizing.prepare_ahead_frames = std::min(total, sizing.active_window_frames + kPrepareLeadFrames);

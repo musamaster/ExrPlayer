@@ -76,6 +76,7 @@ struct Options
     int active_window = 0;
     int chunk_threads = 12;
     int producer_runway = -1;
+    int producer_upload_interval = 2;
     int vram_budget_percent = 90;
     bool hybrid_cache = true;
     int ram_cache_window = 0;
@@ -339,6 +340,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.producer_runway = std::clamp(_wtoi(argv[++i]), 0, static_cast<int>(dwab_stream::kMaxSlots) - 1);
         }
+        else if ((arg == L"--producer-upload-interval" || arg == L"--upload-every-frames") && i + 1 < argc)
+        {
+            options.producer_upload_interval = std::clamp(_wtoi(argv[++i]), 1, 16);
+        }
         else if (arg == L"--chunk-threads" && i + 1 < argc)
         {
             options.chunk_threads = std::clamp(_wtoi(argv[++i]), 1, 128);
@@ -427,7 +432,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N] [--producer-upload-interval N]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -571,6 +576,18 @@ void PermitProducerUploads(dwab_stream::SharedState& shared, uint32_t count = 1)
     MemoryBarrier();
 }
 
+void SetProducerPaused(dwab_stream::SharedState& shared, bool paused)
+{
+    const uint32_t old_flags = shared.request_flags;
+    const uint32_t new_flags = paused
+        ? (old_flags | dwab_stream::kRequestFlagProducerPaused)
+        : (old_flags & ~dwab_stream::kRequestFlagProducerPaused);
+    if (new_flags == old_flags)
+        return;
+    shared.request_flags = new_flags;
+    MemoryBarrier();
+}
+
 int FindReadySlot(const dwab_stream::SharedState& shared, int frame)
 {
     const uint32_t slot_count = std::min<uint32_t>(shared.slot_count, dwab_stream::kMaxSlots);
@@ -594,6 +611,36 @@ int CountContiguousReady(const dwab_stream::SharedState& shared, int start_frame
             break;
     }
     return count;
+}
+
+using PlayerClock = std::chrono::steady_clock;
+
+PlayerClock::duration PlaybackFrameDuration(int fps)
+{
+    return std::chrono::duration_cast<PlayerClock::duration>(
+        std::chrono::duration<double>(1.0 / static_cast<double>(std::max(1, fps))));
+}
+
+void WaitForPlaybackDeadline(PlayerClock::time_point deadline)
+{
+    for (;;)
+    {
+        const auto now = PlayerClock::now();
+        if (now >= deadline)
+            return;
+
+        const auto remaining = deadline - now;
+        if (remaining > std::chrono::milliseconds(2))
+        {
+            Sleep(1);
+        }
+        else
+        {
+            // Yielding in the final timing window is a common source of one-frame
+            // hiccups under desktop GPU load, so spin briefly for presentation.
+            YieldProcessor();
+        }
+    }
 }
 
 int AdaptiveWarmupTarget(
@@ -1038,6 +1085,10 @@ private:
         queue_->ExecuteCommandLists(1, lists);
         QueryPerformanceCounter(&t1);
         timing.execute_ms = TicksToMs(t1.QuadPart - t0.QuadPart);
+        QueryPerformanceCounter(&t0);
+        timing.signal_value = SignalFrame(backbuffer_index);
+        QueryPerformanceCounter(&t1);
+        timing.signal_ms = TicksToMs(t1.QuadPart - t0.QuadPart);
         if (before_present_callback_)
             before_present_callback_(before_present_context_);
         LARGE_INTEGER before {};
@@ -1048,10 +1099,6 @@ private:
         out_present_ms = TicksToMs(after.QuadPart - before.QuadPart);
         timing.present_ms = out_present_ms;
         CaptureMediaStats(timing);
-        QueryPerformanceCounter(&t0);
-        timing.signal_value = SignalFrame(backbuffer_index);
-        QueryPerformanceCounter(&t1);
-        timing.signal_ms = TicksToMs(t1.QuadPart - t0.QuadPart);
         return true;
     }
 
@@ -1574,6 +1621,8 @@ struct PresentSample
     uint32_t hard_drop = 0;
     uint32_t miss = 0;
     uint32_t resident = 0;
+    uint32_t ram_cached = 0;
+    uint32_t ram_cached_lead = 0;
     uint64_t uploads = 0;
     uint64_t prepares = 0;
     double prepare_ms = 0.0;
@@ -1730,6 +1779,8 @@ struct PresentStats
                 hard_drop ? 1u : 0u,
                 presented ? 0u : 1u,
                 stream ? static_cast<uint32_t>(std::max<int32_t>(0, stream->resident_count)) : 0u,
+                stream ? static_cast<uint32_t>(std::max<int32_t>(0, stream->ram_cached_count)) : 0u,
+                stream ? static_cast<uint32_t>(std::max<int32_t>(0, stream->ram_cached_lead)) : 0u,
                 stream ? stream->uploads : 0u,
                 stream ? stream->prepares : 0u,
                 stream ? stream->last_prepare_ms : 0.0,
@@ -1782,6 +1833,7 @@ struct App
     std::vector<CachedPlaybackFrame> cache_only_frames;
     size_t cache_only_index = 0;
     int pending_producer_frame = -1;
+    uint64_t producer_upload_tick = 0;
     bool permit_before_present = false;
 };
 
@@ -2260,7 +2312,7 @@ void WritePresentLog()
     std::ofstream log(g_app->options.present_log_path, std::ios::binary);
     if (!log)
         return;
-    log << "sample,frame,presentMs,frameMs,visualDrop,hardDrop,displayDrop,miss,held,resident,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs,bindMs,waitBackbufferMs,encodeMs,executeMs,signalMs,mediaValid,mediaPresentCount,mediaPresentRefreshCount,mediaSyncRefreshCount,mediaRefreshDelta\n";
+    log << "sample,frame,presentMs,frameMs,visualDrop,hardDrop,displayDrop,miss,held,resident,ramCached,ramLead,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs,bindMs,waitBackbufferMs,encodeMs,executeMs,signalMs,mediaValid,mediaPresentCount,mediaPresentRefreshCount,mediaSyncRefreshCount,mediaRefreshDelta\n";
     for (size_t i = 0; i < g_app->present_stats.samples.size(); ++i)
     {
         const auto& sample = g_app->present_stats.samples[i];
@@ -2274,6 +2326,8 @@ void WritePresentLog()
             << sample.miss << ','
             << sample.held << ','
             << sample.resident << ','
+            << sample.ram_cached << ','
+            << sample.ram_cached_lead << ','
             << sample.uploads << ','
             << sample.prepares << ','
             << sample.prepare_ms << ','
@@ -2417,12 +2471,25 @@ int wmain(int argc, wchar_t** argv)
     const int warmup_target = AdaptiveWarmupTarget(app.snapshot, app.options.fps);
     if (app.options.producer_runway < 0)
         app.options.producer_runway = AutoProducerRunway(app.snapshot, app.options.fps);
-    const int warmup_timeout_ms = app.options.warmup_ms < 0
+    const int base_warmup_timeout_ms = app.options.warmup_ms < 0
         ? AutoWarmupTimeoutMs(app.snapshot, warmup_target, app.options.fps)
         : app.options.warmup_ms;
+    const bool wants_ram_warmup =
+        app.options.hybrid_cache &&
+        app.snapshot.texture_format == static_cast<uint32_t>(dwab_stream::TextureFormat::Bc6u) &&
+        static_cast<int>(app.snapshot.frame_count) > warmup_target;
+    const int ram_warmup_target = wants_ram_warmup
+        ? std::min<int>(warmup_target, static_cast<int>(app.snapshot.frame_count) - warmup_target)
+        : 0;
+    const int warmup_timeout_ms = base_warmup_timeout_ms +
+        (ram_warmup_target > 0 && app.options.warmup_ms < 0
+            ? AutoWarmupTimeoutMs(app.snapshot, ram_warmup_target, app.options.fps)
+            : 0);
     std::wcout << L"dynamic playback sizing warmupFrames=" << warmup_target
+               << L" ramWarmupFrames=" << ram_warmup_target
                << L" activeWindow=" << app.snapshot.active_window
                << L" producerRunway=" << app.options.producer_runway
+               << L" producerUploadInterval=" << app.options.producer_upload_interval
                << L" warmupTimeoutMs=" << warmup_timeout_ms
                << L" vramBudgetPercent=" << app.options.vram_budget_percent
                << L" hybridCache=" << (app.options.hybrid_cache ? L"true" : L"false")
@@ -2524,8 +2591,9 @@ int wmain(int argc, wchar_t** argv)
 
         RefreshSnapshotAndCache(50);
         const int ready_count = CountContiguousReady(app.snapshot, 0, warmup_target);
+        const int ram_ready_count = static_cast<int>(app.snapshot.ram_cached_lead);
         const auto now = std::chrono::steady_clock::now();
-        if (ready_count >= warmup_target)
+        if (ready_count >= warmup_target && ram_ready_count >= ram_warmup_target)
             break;
 
         if (now >= next_warmup_preview && CachedReadySlot(app.current_frame) >= 0)
@@ -2575,12 +2643,17 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
+    if (!app.options.cache_only && app.stream.shared && app.options.producer_runway > 0)
+    {
+        const int ready_runway = CountContiguousReady(app.snapshot, app.current_frame, app.options.producer_runway + 1);
+        SetProducerPaused(*app.stream.shared, ready_runway > app.options.producer_runway);
+    }
     RenderCurrentFrame();
     app.present_stats.Initialize(!app.options.present_log_path.empty());
     next_title = std::chrono::steady_clock::now();
     auto next_snapshot = std::chrono::steady_clock::now();
-    const auto frame_duration = std::chrono::microseconds(1000000 / std::max(1, app.options.fps));
-    auto next_present_time = std::chrono::steady_clock::now();
+    const auto frame_duration = PlaybackFrameDuration(app.options.fps);
+    auto next_present_time = PlayerClock::now() + frame_duration;
 
     while (!app.quit)
     {
@@ -2603,15 +2676,7 @@ int wmain(int argc, wchar_t** argv)
             {
                 if (app.options.software_pace)
                 {
-                    auto pace_now = std::chrono::steady_clock::now();
-                    if (pace_now < next_present_time)
-                    {
-                        const auto remaining = next_present_time - pace_now;
-                        if (remaining > std::chrono::milliseconds(2))
-                            std::this_thread::sleep_for(remaining - std::chrono::milliseconds(1));
-                        while (std::chrono::steady_clock::now() < next_present_time)
-                            Sleep(0);
-                    }
+                    WaitForPlaybackDeadline(next_present_time);
                 }
                 else if (app.options.wait_frame_latency && app.last_presented)
                 {
@@ -2627,7 +2692,6 @@ int wmain(int argc, wchar_t** argv)
                     app.last_wait_latency_ms = 0.0;
                 }
 
-                const auto frame_start_time = std::chrono::steady_clock::now();
                 app.cache_only_index = (app.cache_only_index + 1) % app.cache_only_frames.size();
                 app.last_presented = RenderCacheOnlyFrame(app.cache_only_index);
                 if (!app.last_presented)
@@ -2637,9 +2701,10 @@ int wmain(int argc, wchar_t** argv)
                 }
                 if (app.options.software_pace)
                 {
-                    next_present_time = frame_start_time + frame_duration;
-                    if (std::chrono::steady_clock::now() > next_present_time + std::chrono::milliseconds(100))
-                        next_present_time = std::chrono::steady_clock::now();
+                    next_present_time += frame_duration;
+                    const auto after_present = PlayerClock::now();
+                    if (after_present > next_present_time + std::chrono::milliseconds(100))
+                        next_present_time = after_present + frame_duration;
                 }
             }
             else
@@ -2656,15 +2721,7 @@ int wmain(int argc, wchar_t** argv)
                 }
                 if (app.options.software_pace)
                 {
-                    auto pace_now = std::chrono::steady_clock::now();
-                    if (pace_now < next_present_time)
-                    {
-                        const auto remaining = next_present_time - pace_now;
-                        if (remaining > std::chrono::milliseconds(2))
-                            std::this_thread::sleep_for(remaining - std::chrono::milliseconds(1));
-                        while (std::chrono::steady_clock::now() < next_present_time)
-                            Sleep(0);
-                    }
+                    WaitForPlaybackDeadline(next_present_time);
                 }
                 else if (app.options.wait_frame_latency && app.last_presented)
                 {
@@ -2679,13 +2736,13 @@ int wmain(int argc, wchar_t** argv)
                 {
                     app.last_wait_latency_ms = 0.0;
                 }
-                const auto frame_start_time = std::chrono::steady_clock::now();
                 const int frame_to_render = next_ready ? next_frame : app.current_frame;
                 const int render_slot = next_ready ? next_slot : CachedReadySlot(app.current_frame);
                 const int producer_frame = next_ready ? WrapFrame(frame_to_render + 1, total) : next_frame;
                 const bool runway_ready = next_ready &&
                     app.options.producer_runway > 0 &&
                     CachedReadySlot(WrapFrame(frame_to_render + app.options.producer_runway, total)) >= 0;
+                SetProducerPaused(*app.stream.shared, runway_ready);
                 app.pending_producer_frame = runway_ready ? -1 : producer_frame;
                 app.last_presented = RenderCachedFrameSlot(frame_to_render, render_slot, !next_ready);
                 if (!next_ready)
@@ -2698,21 +2755,30 @@ int wmain(int argc, wchar_t** argv)
                 }
                 else if (!app.permit_before_present && app.pending_producer_frame >= 0)
                 {
-                    RequestFrame(*app.stream.shared, app.pending_producer_frame);
-                    PermitProducerUploads(*app.stream.shared, 1);
+                    const int producer_interval = std::max(1, app.options.producer_upload_interval);
+                    const bool cadence_ready = !next_ready ||
+                        producer_interval <= 1 ||
+                        (++app.producer_upload_tick % static_cast<uint64_t>(producer_interval)) == 0;
+                    if (cadence_ready)
+                    {
+                        SetProducerPaused(*app.stream.shared, false);
+                        RequestFrame(*app.stream.shared, app.pending_producer_frame);
+                        PermitProducerUploads(*app.stream.shared, 1);
+                    }
                     app.pending_producer_frame = -1;
                 }
                 if (app.options.software_pace)
                 {
-                    next_present_time = frame_start_time + frame_duration;
-                    if (std::chrono::steady_clock::now() > next_present_time + std::chrono::milliseconds(100))
-                        next_present_time = std::chrono::steady_clock::now();
+                    next_present_time += frame_duration;
+                    const auto after_present = PlayerClock::now();
+                    if (after_present > next_present_time + std::chrono::milliseconds(100))
+                        next_present_time = after_present + frame_duration;
                 }
             }
         }
         else
         {
-            next_present_time = std::chrono::steady_clock::now() + frame_duration;
+            next_present_time = PlayerClock::now() + frame_duration;
             Sleep(0);
         }
 

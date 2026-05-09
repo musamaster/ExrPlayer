@@ -29,6 +29,9 @@ struct CudaDwabPreparedFrame
     double ac_huffman_ms = 0.0;
     double dc_decode_ms = 0.0;
     double ac_meta_ms = 0.0;
+    double max_chunk_ac_ms = 0.0;
+    double max_chunk_dc_ms = 0.0;
+    double max_chunk_meta_ms = 0.0;
     void* pinned_dc = nullptr;
     void* pinned_ac = nullptr;
     size_t pinned_dc_capacity = 0;

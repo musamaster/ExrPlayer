@@ -22,8 +22,10 @@ extern "C" {
 #include <condition_variable>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -224,7 +226,7 @@ public:
         if (total <= 0)
             return;
 
-        EnsureThreads(std::min(total, std::max(1, requested_threads)));
+        EnsureThreads(std::max(1, requested_threads));
         if (workers_.empty())
         {
             for (ChunkDecodeWork& work : chunk_work)
@@ -549,9 +551,12 @@ uint64_t HashHufTable(uint32_t im, uint32_t iM, const uint8_t* table, size_t tab
 uint64_t ReadBE64Safe(const uint8_t* data)
 {
     uint64_t value = 0;
-    for (int i = 0; i < 8; ++i)
-        value = (value << 8) | static_cast<uint64_t>(data[i]);
-    return value;
+    std::memcpy(&value, data, sizeof(value));
+#if defined(_MSC_VER)
+    return _byteswap_uint64(value);
+#else
+    return __builtin_bswap64(value);
+#endif
 }
 
 uint64_t FastHufReadBits(int num_bits, uint64_t& bits, int& bit_count, const uint8_t*& cursor)
@@ -1362,6 +1367,53 @@ bool UseFusedHufMeta()
     return GetEnvInt("EXR_PLAYER_FUSED_HUF_META", 0) != 0;
 }
 
+bool UsePreparePinnedMemory()
+{
+    return GetEnvInt("EXR_PLAYER_PREPARE_PINNED", 1) != 0;
+}
+
+bool UseMemoryExrIo()
+{
+    return GetEnvInt("EXR_PLAYER_MEMORY_EXR_IO", 0) != 0;
+}
+
+bool UseParallelChunkRead()
+{
+    return GetEnvInt("EXR_PLAYER_PARALLEL_CHUNK_READ", 0) != 0;
+}
+
+int ParallelChunkReadThreads(int fallback)
+{
+    return std::max(1, GetEnvInt("EXR_PLAYER_PARALLEL_CHUNK_READ_THREADS", fallback));
+}
+
+struct MemoryReadSource
+{
+    const uint8_t* data = nullptr;
+    uint64_t size = 0;
+};
+
+int64_t MemoryReadCallback(
+    exr_const_context_t,
+    void* userdata,
+    void* buffer,
+    uint64_t size,
+    uint64_t offset,
+    exr_stream_error_func_ptr_t)
+{
+    const auto* source = static_cast<const MemoryReadSource*>(userdata);
+    if (!source || !source->data || !buffer || offset > source->size || size > source->size - offset)
+        return -1;
+    std::memcpy(buffer, source->data + offset, static_cast<size_t>(size));
+    return static_cast<int64_t>(size);
+}
+
+int64_t MemorySizeCallback(exr_const_context_t, void* userdata)
+{
+    const auto* source = static_cast<const MemoryReadSource*>(userdata);
+    return source ? static_cast<int64_t>(source->size) : -1;
+}
+
 bool DecodeChunkPayload(ChunkDecodeWork& work)
 {
     const bool gpu_ac_meta = UseGpuAcMeta();
@@ -2044,6 +2096,9 @@ bool PrepareDwabFrameCudaInput(
     out_frame.ac_huffman_ms = 0.0;
     out_frame.dc_decode_ms = 0.0;
     out_frame.ac_meta_ms = 0.0;
+    out_frame.max_chunk_ac_ms = 0.0;
+    out_frame.max_chunk_dc_ms = 0.0;
+    out_frame.max_chunk_meta_ms = 0.0;
     out_frame.dc_count = 0;
     out_frame.ac_count = 0;
     out_frame.dc.clear();
@@ -2057,8 +2112,40 @@ bool PrepareDwabFrameCudaInput(
     const auto started = Clock::now();
 
     auto mark = Clock::now();
+    std::vector<uint8_t> memory_file;
+    MemoryReadSource memory_source;
     exr_context_t ctxt = nullptr;
     exr_context_initializer_t ctxtinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
+    if (UseMemoryExrIo())
+    {
+        const auto read_mark = Clock::now();
+        std::error_code size_ec;
+        const uintmax_t file_size = std::filesystem::file_size(path, size_ec);
+        if (size_ec || file_size == 0 || file_size > static_cast<uintmax_t>(std::numeric_limits<size_t>::max()))
+        {
+            error = L"Failed to query EXR file size for memory IO.";
+            return false;
+        }
+        memory_file.resize(static_cast<size_t>(file_size));
+        std::ifstream input(path, std::ios::binary);
+        if (!input)
+        {
+            error = L"Failed to open EXR file for memory IO.";
+            return false;
+        }
+        input.read(reinterpret_cast<char*>(memory_file.data()), static_cast<std::streamsize>(memory_file.size()));
+        if (!input)
+        {
+            error = L"Failed to read EXR file for memory IO.";
+            return false;
+        }
+        out_frame.read_ms += MsSince(read_mark);
+        memory_source.data = memory_file.data();
+        memory_source.size = static_cast<uint64_t>(memory_file.size());
+        ctxtinit.user_data = &memory_source;
+        ctxtinit.read_fn = MemoryReadCallback;
+        ctxtinit.size_fn = MemorySizeCallback;
+    }
     exr_result_t rv = exr_start_read(&ctxt, path.string().c_str(), &ctxtinit);
     if (rv != EXR_ERR_SUCCESS)
     {
@@ -2101,10 +2188,11 @@ bool PrepareDwabFrameCudaInput(
     out_frame.total_blocks_y = (height + 7) / 8;
 
     std::vector<ChunkDecodeWork> chunk_work(static_cast<size_t>(chunk_count));
+    std::vector<exr_chunk_info_t> chunk_infos(static_cast<size_t>(chunk_count));
+    mark = Clock::now();
     for (int chunk = 0; chunk < chunk_count; ++chunk)
     {
-        mark = Clock::now();
-        exr_chunk_info_t cinfo {};
+        exr_chunk_info_t& cinfo = chunk_infos[static_cast<size_t>(chunk)];
         const int y = dw.min.y + (chunk * scanlines_per_chunk);
         rv = exr_read_scanline_chunk_info(ctxt, 0, y, &cinfo);
         if (rv != EXR_ERR_SUCCESS)
@@ -2123,15 +2211,66 @@ bool PrepareDwabFrameCudaInput(
         work.plane_blocks = static_cast<uint32_t>(work.blocks_x * work.blocks_y);
         work.component_blocks = work.plane_blocks * 3u;
         work.packed.resize(static_cast<size_t>(cinfo.packed_size));
-        rv = exr_read_chunk(ctxt, 0, &cinfo, work.packed.data());
-        if (rv != EXR_ERR_SUCCESS)
+    }
+
+    if (UseParallelChunkRead() && chunk_count > 1)
+    {
+        std::atomic<int> next_chunk { 0 };
+        std::atomic<bool> read_ok { true };
+        std::mutex read_error_mutex;
+        std::wstring read_error;
+        const int read_threads = std::min(chunk_count, ParallelChunkReadThreads(chunk_threads));
+        std::vector<std::thread> readers;
+        readers.reserve(static_cast<size_t>(read_threads));
+        for (int thread = 0; thread < read_threads; ++thread)
         {
-            error = L"exr_read_chunk failed: " + Widen(exr_get_default_error_message(rv));
+            readers.emplace_back([&] {
+                for (;;)
+                {
+                    const int chunk = next_chunk.fetch_add(1, std::memory_order_relaxed);
+                    if (chunk >= chunk_count || !read_ok.load(std::memory_order_acquire))
+                        break;
+                    ChunkDecodeWork& work = chunk_work[static_cast<size_t>(chunk)];
+                    exr_chunk_info_t& cinfo = chunk_infos[static_cast<size_t>(chunk)];
+                    const exr_result_t read_rv = exr_read_chunk(ctxt, 0, &cinfo, work.packed.data());
+                    if (read_rv != EXR_ERR_SUCCESS)
+                    {
+                        {
+                            std::scoped_lock lock(read_error_mutex);
+                            if (read_error.empty())
+                                read_error = L"exr_read_chunk failed: " + Widen(exr_get_default_error_message(read_rv));
+                        }
+                        read_ok.store(false, std::memory_order_release);
+                        break;
+                    }
+                }
+            });
+        }
+        for (std::thread& reader : readers)
+            reader.join();
+        if (!read_ok.load(std::memory_order_acquire))
+        {
+            error = read_error.empty() ? L"exr_read_chunk failed." : read_error;
             finish_context();
             return false;
         }
-        out_frame.read_ms += MsSince(mark);
     }
+    else
+    {
+        for (int chunk = 0; chunk < chunk_count; ++chunk)
+        {
+            ChunkDecodeWork& work = chunk_work[static_cast<size_t>(chunk)];
+            exr_chunk_info_t& cinfo = chunk_infos[static_cast<size_t>(chunk)];
+            rv = exr_read_chunk(ctxt, 0, &cinfo, work.packed.data());
+            if (rv != EXR_ERR_SUCCESS)
+            {
+                error = L"exr_read_chunk failed: " + Widen(exr_get_default_error_message(rv));
+                finish_context();
+                return false;
+            }
+        }
+    }
+    out_frame.read_ms += MsSince(mark);
     finish_context();
 
     size_t total_ac_values = 0;
@@ -2169,7 +2308,25 @@ bool PrepareDwabFrameCudaInput(
         total_meta_values += work.component_blocks;
     }
 
-    if (total_dc_values > 0 && out_frame.pinned_dc_capacity < total_dc_values)
+    const bool use_pinned_prepare = UsePreparePinnedMemory();
+    if (!use_pinned_prepare)
+    {
+        if (out_frame.pinned_dc)
+        {
+            cudaFreeHost(out_frame.pinned_dc);
+            out_frame.pinned_dc = nullptr;
+            out_frame.pinned_dc_capacity = 0;
+        }
+        if (out_frame.pinned_ac)
+        {
+            cudaFreeHost(out_frame.pinned_ac);
+            out_frame.pinned_ac = nullptr;
+            out_frame.pinned_ac_capacity = 0;
+        }
+        out_frame.dc.resize(total_dc_values);
+        out_frame.ac.resize(total_ac_values);
+    }
+    else if (total_dc_values > 0 && out_frame.pinned_dc_capacity < total_dc_values)
     {
         if (out_frame.pinned_dc)
         {
@@ -2189,7 +2346,7 @@ bool PrepareDwabFrameCudaInput(
         out_frame.pinned_dc_capacity = total_dc_values;
     }
     out_frame.dc_count = total_dc_values;
-    if (total_ac_values > 0 && out_frame.pinned_ac_capacity < total_ac_values)
+    if (use_pinned_prepare && total_ac_values > 0 && out_frame.pinned_ac_capacity < total_ac_values)
     {
         if (out_frame.pinned_ac)
         {
@@ -2236,6 +2393,9 @@ bool PrepareDwabFrameCudaInput(
         out_frame.ac_huffman_ms += work.ac_ms;
         out_frame.dc_decode_ms += work.dc_ms;
         out_frame.ac_meta_ms += work.meta_ms;
+        out_frame.max_chunk_ac_ms = std::max(out_frame.max_chunk_ac_ms, work.ac_ms);
+        out_frame.max_chunk_dc_ms = std::max(out_frame.max_chunk_dc_ms, work.dc_ms);
+        out_frame.max_chunk_meta_ms = std::max(out_frame.max_chunk_meta_ms, work.meta_ms);
     }
 
     out_frame.prepare_ms = MsSince(started);

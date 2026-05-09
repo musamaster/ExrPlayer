@@ -5,11 +5,12 @@
 namespace dwab_stream
 {
 constexpr uint32_t kMagic = 0x42574144; // DWAB
-constexpr uint32_t kVersion = 4;
+constexpr uint32_t kVersion = 6;
 constexpr uint32_t kMaxSlots = 2048;
 constexpr uint32_t kProtectedSlots = 256;
 constexpr uint32_t kMaxPathChars = 520;
 constexpr uint32_t kMaxNameChars = 64;
+constexpr uint32_t kRequestFlagProducerPaused = 1u << 0;
 
 enum class StreamState : uint32_t
 {
@@ -62,6 +63,8 @@ struct SharedState
     uint64_t present_serial = 0;
     int32_t current_frame = 0;
     int32_t resident_count = 0;
+    int32_t ram_cached_count = 0;
+    int32_t ram_cached_lead = 0;
     int32_t active_window = 0;
     int32_t requested_frame = 0;
     uint32_t request_flags = 0;
@@ -70,6 +73,7 @@ struct SharedState
     uint32_t compression_flags = 0;
     uint64_t upload_permit_serial = 0;
     uint64_t upload_consumed_serial = 0;
+    uint64_t ram_cache_bytes = 0;
     int32_t protected_slots[kProtectedSlots] {};
     wchar_t present_fence_name[kMaxNameChars] {};
     uint64_t slot_present_fence_values[kMaxSlots] {};

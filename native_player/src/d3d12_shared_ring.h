@@ -44,11 +44,31 @@ public:
         size_t slot_index,
         int frame_index,
         const CudaDwabPreparedFrame& frame,
+        std::vector<uint8_t>* out_bc6_payload,
+        std::wstring& error);
+    bool UploadPreparedCudaToSlot(
+        size_t slot_index,
+        int frame_index,
+        const CudaDwabPreparedFrame& frame,
+        std::wstring& error)
+    {
+        return UploadPreparedCudaToSlot(slot_index, frame_index, frame, nullptr, error);
+    }
+
+    bool UploadBc6PayloadToSlot(
+        size_t slot_index,
+        int frame_index,
+        const std::vector<uint8_t>& bc6_payload,
+        std::wstring& error);
+    bool EncodePreparedCudaToBc6Payload(
+        const CudaDwabPreparedFrame& frame,
+        std::vector<uint8_t>& out_bc6_payload,
         std::wstring& error);
 
     size_t SlotCount() const { return slots_.size(); }
     const SlotInfo& GetSlotInfo(size_t slot_index) const { return slots_[slot_index].info; }
     uint64_t UploadCount() const { return upload_count_; }
+    uint64_t Bc6PayloadBytes() const { return output_format_ == OutputFormat::Bc6u ? copy_buffer_size_ : 0; }
     double LastUploadMs() const { return last_upload_ms_; }
     double LastReconstructMs() const { return last_reconstruct_ms_; }
     double LastCudaCopyMs() const { return last_cuda_copy_ms_; }
@@ -92,6 +112,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator_;
     Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> command_list_;
+    D3D12_COMMAND_LIST_TYPE command_list_type_ = D3D12_COMMAND_LIST_TYPE_DIRECT;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
     HANDLE fence_event_ = nullptr;
     uint64_t fence_value_ = 0;
@@ -102,6 +123,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> source_texture_;
     Microsoft::WRL::ComPtr<ID3D12Resource> compress_target_;
     Microsoft::WRL::ComPtr<ID3D12Resource> copy_buffer_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> readback_buffer_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> upload_buffer_;
     uint32_t copy_row_pitch_ = 0;
     uint64_t copy_buffer_size_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> constant_buffer_;

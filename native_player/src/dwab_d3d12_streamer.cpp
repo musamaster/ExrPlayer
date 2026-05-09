@@ -27,7 +27,7 @@ using Microsoft::WRL::ComPtr;
 
 namespace
 {
-enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4 };
+enum FrameState : uint8_t { Missing = 0, Preparing = 1, Prepared = 2, Uploading = 3, Resident = 4, Encoding = 6 };
 constexpr uint8_t RamCached = 5;
 constexpr int kReservedSlot = -2;
 constexpr int kRingSlots = static_cast<int>(dwab_stream::kMaxSlots);
@@ -38,16 +38,25 @@ constexpr uint64_t kDefaultResidentBudgetPercent = 90;
 constexpr uint64_t kDefaultRamCacheBudgetPercent = 50;
 constexpr uint64_t kScratchReserveBytes = 768ull * dwab_stream_sizing::kMiB;
 
+int DefaultChunkThreads()
+{
+    const unsigned int hw_threads = std::thread::hardware_concurrency();
+    return std::clamp<int>(hw_threads > 0 ? static_cast<int>(hw_threads) : 24, 24, 48);
+}
+
 struct State
 {
     SequenceProbeResult probe;
     D3D12SharedTextureRing ring;
+    D3D12SharedTextureRing ram_encoder;
     std::vector<uint8_t> states;
     std::vector<int> frame_to_slot;
     std::vector<int> slot_to_frame;
     std::vector<std::shared_ptr<CudaDwabPreparedFrame>> prepared;
     std::vector<int> prepared_slot;
     std::vector<uint64_t> prepared_ram_bytes;
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> final_bc6_payloads;
+    std::vector<uint64_t> final_bc6_bytes;
     std::vector<std::chrono::high_resolution_clock::time_point> prepared_ready_time;
     std::vector<std::shared_ptr<CudaDwabPreparedFrame>> slots;
     std::vector<int> free_slots;
@@ -71,7 +80,8 @@ struct State
     int prepare_slots = kDefaultPrepareSlots;
     int prepare_workers = kDefaultPrepareWorkers;
     int prepare_ahead_frames = 0;
-    int chunk_threads = 12;
+    int chunk_threads = DefaultChunkThreads();
+    int benchmark_start_frame = 0;
     DWORD parent_pid = 0;
     HANDLE parent_process = nullptr;
     std::wstring stream_name_override;
@@ -79,6 +89,7 @@ struct State
     int bc6_quality = 1;
     uint64_t resident_budget_percent = kDefaultResidentBudgetPercent;
     bool hybrid_cache_enabled = true;
+    bool final_bc6_cache_enabled = false;
     int ram_cache_window_frames = 0;
     uint64_t ram_cache_budget_percent = kDefaultRamCacheBudgetPercent;
     uint64_t ram_cache_budget_bytes = 0;
@@ -227,6 +238,13 @@ int PrefillWindowSize()
     return ActiveWindowSize();
 }
 
+bool ProducerPausedLocked()
+{
+    return g.shared &&
+        (g.shared->request_flags & dwab_stream::kRequestFlagProducerPaused) != 0 &&
+        g.uploads.load() >= PrefillWindowSize();
+}
+
 int PreparedLeadLocked()
 {
     const int total = static_cast<int>(g.states.size());
@@ -239,7 +257,7 @@ int PreparedLeadLocked()
     {
         const int frame = WrapFrame(start + offset);
         const uint8_t state = g.states[static_cast<size_t>(frame)];
-        if (state != Prepared && state != Uploading && state != Resident && state != RamCached)
+        if (state != Prepared && state != Encoding && state != Uploading && state != Resident && state != RamCached)
             break;
         ++lead;
     }
@@ -289,21 +307,52 @@ int RamCachedCountLocked()
     return static_cast<int>(std::count(g.states.begin(), g.states.end(), RamCached));
 }
 
+bool HasFinalBc6PayloadLocked(int frame_index)
+{
+    return frame_index >= 0 &&
+        frame_index < static_cast<int>(g.final_bc6_payloads.size()) &&
+        g.final_bc6_payloads[static_cast<size_t>(frame_index)] &&
+        !g.final_bc6_payloads[static_cast<size_t>(frame_index)]->empty();
+}
+
+int RamCachedLeadLocked()
+{
+    const int total = static_cast<int>(g.states.size());
+    if (total <= 0)
+        return 0;
+
+    const int start = RequestedFrame();
+    const int begin = std::min<int>(ActiveWindowSize(), total);
+    const int end = RamCacheWindowSize();
+    int lead = 0;
+    for (int offset = begin; offset < end; ++offset)
+    {
+        const int frame = WrapFrame(start + offset);
+        const size_t index = static_cast<size_t>(frame);
+        if (g.states[index] == Resident || HasFinalBc6PayloadLocked(frame))
+            ++lead;
+        else
+            break;
+    }
+    return lead;
+}
+
 void DropRamCachedFrameLocked(int frame_index)
 {
     if (frame_index < 0 || frame_index >= static_cast<int>(g.states.size()))
         return;
     const size_t index = static_cast<size_t>(frame_index);
-    if (g.states[index] != RamCached)
+    if (!HasFinalBc6PayloadLocked(frame_index) && g.states[index] != RamCached)
         return;
-    if (index < g.prepared_ram_bytes.size())
+    if (index < g.final_bc6_bytes.size())
     {
-        g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.prepared_ram_bytes[index]);
-        g.prepared_ram_bytes[index] = 0;
+        g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.final_bc6_bytes[index]);
+        g.final_bc6_bytes[index] = 0;
     }
-    g.prepared[index].reset();
-    g.prepared_slot[index] = -1;
-    g.states[index] = Missing;
+    if (index < g.final_bc6_payloads.size())
+        g.final_bc6_payloads[index].reset();
+    if (g.states[index] == RamCached)
+        g.states[index] = Missing;
 }
 
 void EvictRamCacheLocked(uint64_t needed_bytes = 0)
@@ -316,7 +365,7 @@ void EvictRamCacheLocked(uint64_t needed_bytes = 0)
     const int window = RamCacheWindowSize();
     for (int frame = 0; frame < total; ++frame)
     {
-        if (g.states[static_cast<size_t>(frame)] == RamCached &&
+        if (HasFinalBc6PayloadLocked(frame) &&
             ForwardDistance(start, frame) >= window)
         {
             DropRamCachedFrameLocked(frame);
@@ -330,7 +379,7 @@ void EvictRamCacheLocked(uint64_t needed_bytes = 0)
         int farthest = -1;
         for (int frame = 0; frame < total; ++frame)
         {
-            if (g.states[static_cast<size_t>(frame)] != RamCached)
+            if (!HasFinalBc6PayloadLocked(frame))
                 continue;
             const int distance = ForwardDistance(start, frame);
             if (distance > farthest)
@@ -634,6 +683,9 @@ void PublishStats(dwab_stream::StreamState state)
     if (!g.shared)
         return;
     int resident = 0;
+    int ram_cached = 0;
+    int ram_cached_lead = 0;
+    uint64_t ram_cache_bytes = 0;
     {
         std::scoped_lock lock(g.mutex);
         for (int frame : g.slot_to_frame)
@@ -641,15 +693,21 @@ void PublishStats(dwab_stream::StreamState state)
             if (frame >= 0)
                 ++resident;
         }
+        ram_cached = RamCachedCountLocked();
+        ram_cached_lead = RamCachedLeadLocked();
+        ram_cache_bytes = g.ram_cache_bytes;
     }
     g.shared->state = static_cast<uint32_t>(state);
     g.shared->uploads = g.ring.UploadCount();
     g.shared->prepares = static_cast<uint64_t>(g.prepares.load());
     g.shared->current_frame = g.current.load();
     g.shared->resident_count = resident;
+    g.shared->ram_cached_count = ram_cached;
+    g.shared->ram_cached_lead = ram_cached_lead;
     g.shared->active_window = static_cast<int32_t>(ActiveWindowSize());
     g.shared->last_prepare_ms = g.last_prepare_ms.load();
     g.shared->last_upload_ms = g.ring.LastUploadMs();
+    g.shared->ram_cache_bytes = ram_cache_bytes;
     MemoryBarrier();
 }
 
@@ -706,18 +764,58 @@ void TraceUploadRow(
         << '\n';
 }
 
+void TraceRamUploadRow(
+    int frame_index,
+    int ring_slot,
+    size_t payload_bytes,
+    double queue_wait_ms,
+    double upload_total_ms,
+    double publish_ms,
+    double prepare_to_resident_ms,
+    int resident_count)
+{
+    if (!g.trace_log.is_open())
+        return;
+
+    std::scoped_lock trace_lock(g.trace_mutex);
+    g.trace_log
+        << "upload_ram,"
+        << frame_index << ','
+        << ring_slot << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << static_cast<double>(payload_bytes) << ','
+        << queue_wait_ms << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << upload_total_ms << ','
+        << publish_ms << ','
+        << prepare_to_resident_ms << ','
+        << g.uploads.load() << ','
+        << g.prepares.load() << ','
+        << resident_count << ','
+        << ActiveWindowSize() << ','
+        << RequestedFrame()
+        << '\n';
+}
+
 int FindPrepareJobLocked()
 {
     const int total = static_cast<int>(g.states.size());
     const int start = RequestedFrame();
     const int window = PrepareWindowSize();
     const int ram_window = RamCacheWindowSize();
+    const bool producer_paused = ProducerPausedLocked();
     const int prefill_window = PrefillWindowSize();
     const bool prefill = g.uploads.load() < prefill_window;
     const int max_playback_lead = prefill
         ? std::min(window, prefill_window)
         : std::min(window, ActiveWindowSize() + kPlaybackPrepareLead);
-    if (PreparedLeadLocked() < max_playback_lead)
+    if (!producer_paused && PreparedLeadLocked() < max_playback_lead)
     {
         for (int offset = 0; offset < window; ++offset)
         {
@@ -730,12 +828,14 @@ int FindPrepareJobLocked()
         }
     }
 
-    if (g.hybrid_cache_enabled &&
-        ram_window > window &&
+    const int ram_start = std::min<int>(ActiveWindowSize(), ram_window);
+    if (g.final_bc6_cache_enabled &&
+        g.uploads.load() >= PrefillWindowSize() &&
+        ram_window > ram_start &&
         (g.ram_cache_budget_bytes == 0 ||
          g.ram_cache_bytes < g.ram_cache_budget_bytes))
     {
-        for (int offset = window; offset < ram_window; ++offset)
+        for (int offset = ram_start; offset < ram_window; ++offset)
         {
             const int frame = WrapFrame(start + offset);
             if (g.states[static_cast<size_t>(frame)] == Missing)
@@ -745,6 +845,7 @@ int FindPrepareJobLocked()
             }
         }
     }
+
     return -1;
 }
 
@@ -767,68 +868,25 @@ void PrepareWorker()
             frame_index = FindPrepareJobLocked();
             if (frame_index < 0)
             {
+                const bool producer_paused = ProducerPausedLocked();
                 g.free_slots.push_back(slot_id);
                 lock.unlock();
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::this_thread::sleep_for(producer_paused ? std::chrono::milliseconds(25) : std::chrono::milliseconds(1));
                 continue;
             }
         }
 
         std::wstring error;
         const bool ok = PrepareDwabFrameCudaInput(g.probe.files[static_cast<size_t>(frame_index)], g.chunk_threads, *frame, error);
-        std::shared_ptr<CudaDwabPreparedFrame> ram_frame;
-        uint64_t ram_frame_bytes = 0;
-        if (ok && g.hybrid_cache_enabled)
-        {
-            bool wants_ram_cache = false;
-            {
-                std::scoped_lock lock(g.mutex);
-                if (ForwardDistance(RequestedFrame(), frame_index) >= PrepareWindowSize())
-                    wants_ram_cache = true;
-            }
-            if (wants_ram_cache)
-            {
-                ram_frame = ClonePreparedFramePageable(*frame);
-                ram_frame_bytes = PreparedFramePageableBytes(*ram_frame);
-            }
-        }
         {
             std::scoped_lock lock(g.mutex);
             if (ok)
             {
                 g.last_prepare_ms = frame->prepare_ms;
-                const bool should_ram_cache =
-                    ram_frame &&
-                    g.hybrid_cache_enabled &&
-                    ForwardDistance(RequestedFrame(), frame_index) >= PrepareWindowSize();
-                if (should_ram_cache)
-                    EvictRamCacheLocked(ram_frame_bytes);
-                if (should_ram_cache &&
-                    (g.ram_cache_budget_bytes == 0 ||
-                     g.ram_cache_bytes + ram_frame_bytes <= g.ram_cache_budget_bytes))
-                {
-                    g.prepared[static_cast<size_t>(frame_index)] = ram_frame;
-                    g.prepared_slot[static_cast<size_t>(frame_index)] = -1;
-                    g.prepared_ram_bytes[static_cast<size_t>(frame_index)] = ram_frame_bytes;
-                    g.ram_cache_bytes += ram_frame_bytes;
-                    g.states[static_cast<size_t>(frame_index)] = RamCached;
-                    g.free_slots.push_back(slot_id);
-                }
-                else if (should_ram_cache)
-                {
-                    g.prepared[static_cast<size_t>(frame_index)].reset();
-                    g.prepared_slot[static_cast<size_t>(frame_index)] = -1;
-                    g.prepared_ram_bytes[static_cast<size_t>(frame_index)] = 0;
-                    g.states[static_cast<size_t>(frame_index)] = Missing;
-                    g.free_slots.push_back(slot_id);
-                }
-                else
-                {
-                    g.prepared[static_cast<size_t>(frame_index)] = frame;
-                    g.prepared_slot[static_cast<size_t>(frame_index)] = slot_id;
-                    g.prepared_ram_bytes[static_cast<size_t>(frame_index)] = 0;
-                    g.states[static_cast<size_t>(frame_index)] = Prepared;
-                }
+                g.prepared[static_cast<size_t>(frame_index)] = frame;
+                g.prepared_slot[static_cast<size_t>(frame_index)] = slot_id;
+                g.prepared_ram_bytes[static_cast<size_t>(frame_index)] = 0;
+                g.states[static_cast<size_t>(frame_index)] = Prepared;
                 g.prepared_ready_time[static_cast<size_t>(frame_index)] = Clock::now();
                 ++g.prepares;
             }
@@ -844,8 +902,112 @@ void PrepareWorker()
     }
 }
 
-int FindUploadJobLocked()
+int FindEncodeJobLocked()
 {
+    if (!g.final_bc6_cache_enabled)
+        return -1;
+    if (g.uploads.load() < PrefillWindowSize())
+        return -1;
+
+    const int total = static_cast<int>(g.states.size());
+    if (total <= 0)
+        return -1;
+
+    const int start = RequestedFrame();
+    const int begin = std::min<int>(ActiveWindowSize(), total);
+    const int end = RamCacheWindowSize();
+    if (end <= begin)
+        return -1;
+
+    for (int offset = begin; offset < end; ++offset)
+    {
+        const int frame = WrapFrame(start + offset);
+        const size_t index = static_cast<size_t>(frame);
+        if (g.states[index] == Prepared)
+        {
+            g.states[index] = Encoding;
+            return frame;
+        }
+    }
+    return -1;
+}
+
+void RamEncodeWorker()
+{
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    while (!g.stop.load())
+    {
+        int frame_index = -1;
+        int prep_slot = -1;
+        Clock::time_point prepared_at {};
+        std::shared_ptr<CudaDwabPreparedFrame> frame;
+        {
+            std::unique_lock lock(g.mutex);
+            g.cv.wait_for(lock, std::chrono::milliseconds(10), [] {
+                return g.stop.load() || std::any_of(g.states.begin(), g.states.end(), [](uint8_t s) { return s == Prepared; });
+            });
+            if (g.stop.load())
+                return;
+
+            frame_index = FindEncodeJobLocked();
+            if (frame_index < 0)
+                continue;
+
+            const size_t index = static_cast<size_t>(frame_index);
+            frame = g.prepared[index];
+            prep_slot = g.prepared_slot[index];
+            prepared_at = g.prepared_ready_time[index];
+            g.prepared[index].reset();
+            g.prepared_slot[index] = -1;
+        }
+
+        std::vector<uint8_t> bc6_payload;
+        std::wstring error;
+        const bool ok = frame && g.ram_encoder.EncodePreparedCudaToBc6Payload(*frame, bc6_payload, error);
+        {
+            std::scoped_lock lock(g.mutex);
+            const size_t index = static_cast<size_t>(frame_index);
+            if (ok && !bc6_payload.empty())
+            {
+                const uint64_t payload_bytes = static_cast<uint64_t>(bc6_payload.size());
+                EvictRamCacheLocked(payload_bytes);
+                if (g.ram_cache_budget_bytes == 0 || g.ram_cache_bytes + payload_bytes <= g.ram_cache_budget_bytes)
+                {
+                    if (g.final_bc6_bytes[index] > 0)
+                        g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.final_bc6_bytes[index]);
+                    g.final_bc6_payloads[index] = std::make_shared<std::vector<uint8_t>>(std::move(bc6_payload));
+                    g.final_bc6_bytes[index] = payload_bytes;
+                    g.ram_cache_bytes += payload_bytes;
+                    g.states[index] = RamCached;
+                    g.prepared_ready_time[index] = prepared_at;
+                }
+                else
+                {
+                    g.final_bc6_payloads[index].reset();
+                    g.final_bc6_bytes[index] = 0;
+                    g.states[index] = Missing;
+                }
+            }
+            else
+            {
+                g.final_bc6_payloads[index].reset();
+                g.final_bc6_bytes[index] = 0;
+                g.states[index] = Missing;
+                std::wcerr << L"ram encode failed " << frame_index << L": " << error << L"\n";
+            }
+            if (prep_slot >= 0)
+                g.free_slots.push_back(prep_slot);
+        }
+        g.cv.notify_all();
+        g.free_cv.notify_one();
+    }
+}
+
+int FindUploadJobLocked(uint8_t& source_state)
+{
+    if (ProducerPausedLocked())
+        return -1;
+
     const int total = static_cast<int>(g.states.size());
     const int start = RequestedFrame();
     const int prefill_window = PrefillWindowSize();
@@ -856,6 +1018,7 @@ int FindUploadJobLocked()
         const uint8_t state = g.states[static_cast<size_t>(frame)];
         if (state == Prepared || state == RamCached)
         {
+            source_state = state;
             g.states[static_cast<size_t>(frame)] = Uploading;
             return frame;
         }
@@ -871,8 +1034,10 @@ void UploadWorker()
         int frame_index = -1;
         int prep_slot = -1;
         int ring_slot_id = -1;
+        uint8_t source_state = Prepared;
         Clock::time_point prepared_at {};
         std::shared_ptr<CudaDwabPreparedFrame> frame;
+        std::shared_ptr<std::vector<uint8_t>> cached_bc6_payload;
         {
             std::unique_lock lock(g.mutex);
             g.cv.wait_for(lock, std::chrono::milliseconds(10), [] {
@@ -880,12 +1045,18 @@ void UploadWorker()
             });
             if (g.stop.load())
                 return;
-            frame_index = FindUploadJobLocked();
+            frame_index = FindUploadJobLocked(source_state);
             if (frame_index < 0)
+            {
+                const bool producer_paused = ProducerPausedLocked();
+                lock.unlock();
+                if (producer_paused)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
                 continue;
+            }
             if (!TryConsumeUploadPermitLocked())
             {
-                g.states[static_cast<size_t>(frame_index)] = Prepared;
+                g.states[static_cast<size_t>(frame_index)] = source_state;
                 lock.unlock();
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
@@ -893,27 +1064,45 @@ void UploadWorker()
             ring_slot_id = AcquireUploadSlotLocked(frame_index);
             if (ring_slot_id < 0)
             {
-                g.states[static_cast<size_t>(frame_index)] = Prepared;
+                g.states[static_cast<size_t>(frame_index)] = source_state;
                 continue;
             }
             PublishSlotReservedStable(static_cast<size_t>(ring_slot_id));
-            frame = g.prepared[static_cast<size_t>(frame_index)];
-            prep_slot = g.prepared_slot[static_cast<size_t>(frame_index)];
+            if (source_state == RamCached)
+            {
+                cached_bc6_payload = g.final_bc6_payloads[static_cast<size_t>(frame_index)];
+            }
+            else
+            {
+                frame = g.prepared[static_cast<size_t>(frame_index)];
+                prep_slot = g.prepared_slot[static_cast<size_t>(frame_index)];
+            }
             prepared_at = g.prepared_ready_time[static_cast<size_t>(frame_index)];
-            if (g.prepared_ram_bytes[static_cast<size_t>(frame_index)] > 0)
+            if (source_state != RamCached && g.prepared_ram_bytes[static_cast<size_t>(frame_index)] > 0)
             {
                 g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.prepared_ram_bytes[static_cast<size_t>(frame_index)]);
                 g.prepared_ram_bytes[static_cast<size_t>(frame_index)] = 0;
             }
-            g.prepared[static_cast<size_t>(frame_index)].reset();
-            g.prepared_slot[static_cast<size_t>(frame_index)] = -1;
+            if (source_state != RamCached)
+            {
+                g.prepared[static_cast<size_t>(frame_index)].reset();
+                g.prepared_slot[static_cast<size_t>(frame_index)] = -1;
+            }
         }
 
         const size_t ring_slot = static_cast<size_t>(ring_slot_id);
         std::wstring error;
         const auto upload_started = Clock::now();
         const double queue_wait_ms = prepared_at.time_since_epoch().count() != 0 ? MsBetween(prepared_at, upload_started) : 0.0;
-        const bool ok = frame && g.ring.UploadPreparedCudaToSlot(ring_slot, frame_index, *frame, error);
+        std::vector<uint8_t> new_bc6_payload;
+        const bool ok = source_state == RamCached
+            ? (cached_bc6_payload && g.ring.UploadBc6PayloadToSlot(ring_slot, frame_index, *cached_bc6_payload, error))
+            : (frame && g.ring.UploadPreparedCudaToSlot(
+                ring_slot,
+                frame_index,
+                *frame,
+                nullptr,
+                error));
         const double reconstruct_ms = g.ring.LastReconstructMs();
         const double cuda_copy_ms = g.ring.LastCudaCopyMs();
         const double bc6_ms = g.ring.LastBc6DispatchMs();
@@ -932,12 +1121,36 @@ void UploadWorker()
                     {
                         g.frame_to_slot[static_cast<size_t>(old_frame)] = -1;
                         if (g.states[static_cast<size_t>(old_frame)] == Resident)
-                            g.states[static_cast<size_t>(old_frame)] = Missing;
+                            g.states[static_cast<size_t>(old_frame)] =
+                                HasFinalBc6PayloadLocked(old_frame) ? RamCached : Missing;
                     }
                     g.slot_to_frame[ring_slot] = frame_index;
                 }
                 if (frame_index >= 0 && frame_index < static_cast<int>(g.frame_to_slot.size()))
                     g.frame_to_slot[static_cast<size_t>(frame_index)] = static_cast<int>(ring_slot);
+                if (!new_bc6_payload.empty() && frame_index >= 0 && frame_index < static_cast<int>(g.final_bc6_payloads.size()))
+                {
+                    const size_t frame_slot = static_cast<size_t>(frame_index);
+                    if (g.final_bc6_bytes[frame_slot] > 0)
+                    {
+                        g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.final_bc6_bytes[frame_slot]);
+                        g.final_bc6_bytes[frame_slot] = 0;
+                    }
+                    g.final_bc6_payloads[frame_slot].reset();
+                    const uint64_t payload_bytes = static_cast<uint64_t>(new_bc6_payload.size());
+                    EvictRamCacheLocked(payload_bytes);
+                    if (g.ram_cache_budget_bytes == 0 || g.ram_cache_bytes + payload_bytes <= g.ram_cache_budget_bytes)
+                    {
+                        g.final_bc6_payloads[frame_slot] = std::make_shared<std::vector<uint8_t>>(std::move(new_bc6_payload));
+                        g.final_bc6_bytes[frame_slot] = payload_bytes;
+                        g.ram_cache_bytes += payload_bytes;
+                    }
+                    else
+                    {
+                        g.final_bc6_payloads[frame_slot].reset();
+                        g.final_bc6_bytes[frame_slot] = 0;
+                    }
+                }
                 g.states[static_cast<size_t>(frame_index)] = Resident;
                 ++g.uploads;
                 g.current = frame_index;
@@ -951,7 +1164,8 @@ void UploadWorker()
             {
                 if (ring_slot < g.slot_to_frame.size())
                     g.slot_to_frame[ring_slot] = -1;
-                g.states[static_cast<size_t>(frame_index)] = Missing;
+                g.states[static_cast<size_t>(frame_index)] =
+                    source_state == RamCached && HasFinalBc6PayloadLocked(frame_index) ? RamCached : Missing;
                 std::wcerr << L"d3d12 upload failed " << frame_index << L": " << error << L"\n";
             }
             if (prep_slot >= 0)
@@ -968,6 +1182,18 @@ void UploadWorker()
                 reconstruct_ms,
                 cuda_copy_ms,
                 bc6_ms,
+                upload_total_ms,
+                publish_ms,
+                prepare_to_resident_ms,
+                resident_after);
+        }
+        else if (ok && cached_bc6_payload)
+        {
+            TraceRamUploadRow(
+                frame_index,
+                ring_slot_id,
+                cached_bc6_payload->size(),
+                queue_wait_ms,
                 upload_total_ms,
                 publish_ms,
                 prepare_to_resident_ms,
@@ -1055,6 +1281,10 @@ int wmain(int argc, wchar_t** argv)
         {
             g.chunk_threads = std::clamp(_wtoi(argv[++i]), 1, 128);
         }
+        else if ((arg == L"--start-frame" || arg == L"--benchmark-start") && (i + 1) < argc)
+        {
+            g.benchmark_start_frame = std::max(0, _wtoi(argv[++i]));
+        }
         else if ((arg == L"--vram-budget-percent" || arg == L"--resident-budget-percent") && (i + 1) < argc)
         {
             g.resident_budget_percent = static_cast<uint64_t>(std::clamp(_wtoi(argv[++i]), 1, 100));
@@ -1095,6 +1325,7 @@ int wmain(int argc, wchar_t** argv)
                << L" chunkThreads=" << g.chunk_threads
                << L" prepareSlots=" << g.prepare_slots
                << L" prepareAhead=" << g.prepare_ahead_frames
+               << L" startFrame=" << g.benchmark_start_frame
                << L" activeWindow=" << g.active_window_slots
                << L" vramBudgetPercent=" << g.resident_budget_percent
                << L" hybridCache=" << (g.hybrid_cache_enabled ? L"true" : L"false")
@@ -1160,9 +1391,7 @@ int wmain(int argc, wchar_t** argv)
         if (g.ram_cache_window_frames <= 0)
         {
             const int total_frames = static_cast<int>(std::max<size_t>(1, g.probe.files.size()));
-            g.ram_cache_window_frames = std::min<int>(
-                total_frames,
-                std::max<int>(g.prepare_ahead_frames, g.active_window_slots * 3));
+            g.ram_cache_window_frames = total_frames;
         }
         g.ram_cache_window_frames = std::max<int>(g.ram_cache_window_frames, g.prepare_ahead_frames);
     }
@@ -1191,12 +1420,30 @@ int wmain(int argc, wchar_t** argv)
         std::wcerr << L"d3d12 ring failed: " << error << L"\n";
         return 3;
     }
+    g.final_bc6_cache_enabled =
+        g.hybrid_cache_enabled &&
+        g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u;
+    if (g.final_bc6_cache_enabled)
+    {
+        const std::wstring encoder_name = stream_name + L"_RamEncoder";
+        if (!g.ram_encoder.Initialize(g.probe.first_frame.width, g.probe.first_frame.height, 1, encoder_name, g.output_format, g.bc6_quality, error))
+        {
+            std::wcerr << L"d3d12 RAM encoder failed: " << error << L"\n";
+            return 3;
+        }
+    }
     std::wcerr << L"d3d12 ring metadata ok\n";
     std::wcerr << L"publishing shared stream " << stream_name << L"...\n";
     if (!InitShared(stream_name, folder, error))
     {
         std::wcerr << L"shared state failed: " << error << L"\n";
         return 4;
+    }
+    if (g.shared && g.benchmark_start_frame > 0)
+    {
+        g.shared->requested_frame = WrapFrame(g.benchmark_start_frame);
+        g.shared->current_frame = g.shared->requested_frame;
+        g.current = g.shared->requested_frame;
     }
     std::wcerr << L"shared stream published\n";
 
@@ -1206,6 +1453,8 @@ int wmain(int argc, wchar_t** argv)
     g.prepared.resize(g.probe.files.size());
     g.prepared_slot.assign(g.probe.files.size(), -1);
     g.prepared_ram_bytes.assign(g.probe.files.size(), 0);
+    g.final_bc6_payloads.resize(g.probe.files.size());
+    g.final_bc6_bytes.assign(g.probe.files.size(), 0);
     g.prepared_ready_time.resize(g.probe.files.size());
     for (int i = 0; i < g.prepare_slots; ++i)
     {
@@ -1232,6 +1481,9 @@ int wmain(int argc, wchar_t** argv)
     std::vector<std::thread> workers;
     for (int i = 0; i < g.prepare_workers; ++i)
         workers.emplace_back(PrepareWorker);
+    std::thread ram_encoder_worker;
+    if (g.final_bc6_cache_enabled)
+        ram_encoder_worker = std::thread(RamEncodeWorker);
     std::thread uploader(UploadWorker);
 
     const auto started = std::chrono::steady_clock::now();
@@ -1292,11 +1544,14 @@ int wmain(int argc, wchar_t** argv)
     g.free_cv.notify_all();
     for (auto& worker : workers)
         worker.join();
+    if (ram_encoder_worker.joinable())
+        ram_encoder_worker.join();
     uploader.join();
     PublishStats(dwab_stream::StreamState::Stopped);
     if (g.trace_log.is_open())
         g.trace_log.close();
     ShutdownShared();
+    g.ram_encoder.Shutdown();
     g.ring.Shutdown();
     if (g.parent_process)
     {

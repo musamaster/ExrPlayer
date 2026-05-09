@@ -134,6 +134,23 @@ add_custom_command(TARGET dwab_d3d12_streamer POST_BUILD
     "$<TARGET_FILE_DIR:dwab_d3d12_streamer>/compress.hlsl"
 )
 
+add_executable(bc6_copy_bench
+  native_player/src/bc6_copy_bench.cpp
+  native_player/src/d3d12_shared_ring.cpp
+)
+configure_exr_player_target(bc6_copy_bench)
+add_custom_command(TARGET bc6_copy_bench POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_SOURCE_DIR}/native_player/third_party/GPURealTimeBC6H/bin/compress.hlsl"
+    "$<TARGET_FILE_DIR:bc6_copy_bench>/compress.hlsl"
+)
+
+add_executable(dwab_prepare_bench
+  native_player/src/dwab_prepare_bench.cpp
+  native_player/src/sequence_probe.cpp
+)
+configure_exr_player_target(dwab_prepare_bench)
+
 add_executable(dwab_d3d12_stream_verify
   native_player/src/dwab_d3d12_stream_verify.cpp
 )

@@ -215,6 +215,8 @@ void D3D12SharedTextureRing::Shutdown()
     }
     slots_.clear();
     constant_buffer_.Reset();
+    upload_buffer_.Reset();
+    readback_buffer_.Reset();
     copy_buffer_.Reset();
     compress_target_.Reset();
     source_texture_.Reset();
@@ -224,6 +226,7 @@ void D3D12SharedTextureRing::Shutdown()
     command_list_.Reset();
     allocator_.Reset();
     queue_.Reset();
+    command_list_type_ = D3D12_COMMAND_LIST_TYPE_DIRECT;
     fence_.Reset();
     if (fence_event_)
     {
@@ -263,8 +266,12 @@ bool D3D12SharedTextureRing::CreateDevice(std::wstring& error)
         return false;
     }
 
+    command_list_type_ = output_format_ == OutputFormat::Bc6u
+        ? D3D12_COMMAND_LIST_TYPE_COMPUTE
+        : D3D12_COMMAND_LIST_TYPE_DIRECT;
+
     D3D12_COMMAND_QUEUE_DESC queue_desc {};
-    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    queue_desc.Type = command_list_type_;
     queue_desc.Priority = -1;
     hr = device_->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(queue_.GetAddressOf()));
     if (FAILED(hr))
@@ -277,13 +284,13 @@ bool D3D12SharedTextureRing::CreateDevice(std::wstring& error)
         error = HresultMessage(L"CreateCommandQueue(BC6H)", hr);
         return false;
     }
-    hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator_.GetAddressOf()));
+    hr = device_->CreateCommandAllocator(command_list_type_, IID_PPV_ARGS(allocator_.GetAddressOf()));
     if (FAILED(hr))
     {
         error = HresultMessage(L"CreateCommandAllocator(BC6H)", hr);
         return false;
     }
-    hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator_.Get(), nullptr, IID_PPV_ARGS(command_list_.GetAddressOf()));
+    hr = device_->CreateCommandList(0, command_list_type_, allocator_.Get(), nullptr, IID_PPV_ARGS(command_list_.GetAddressOf()));
     if (FAILED(hr))
     {
         error = HresultMessage(L"CreateCommandList(BC6H)", hr);
@@ -508,6 +515,37 @@ bool D3D12SharedTextureRing::CreateUploadResources(std::wstring& error)
 
     D3D12_HEAP_PROPERTIES upload_heap {};
     upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    if (output_format_ == OutputFormat::Bc6u)
+    {
+        D3D12_HEAP_PROPERTIES readback_heap {};
+        readback_heap.Type = D3D12_HEAP_TYPE_READBACK;
+        hr = device_->CreateCommittedResource(
+            &readback_heap,
+            D3D12_HEAP_FLAG_NONE,
+            &buffer_desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr,
+            IID_PPV_ARGS(readback_buffer_.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CreateCommittedResource(BC6H readback buffer)", hr);
+            return false;
+        }
+
+        hr = device_->CreateCommittedResource(
+            &upload_heap,
+            D3D12_HEAP_FLAG_NONE,
+            &buffer_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr,
+            IID_PPV_ARGS(upload_buffer_.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CreateCommittedResource(BC6H payload upload buffer)", hr);
+            return false;
+        }
+    }
+
     D3D12_RESOURCE_DESC cb_desc = buffer_desc;
     cb_desc.Width = 256;
     hr = device_->CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &cb_desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(constant_buffer_.GetAddressOf()));
@@ -643,6 +681,7 @@ bool D3D12SharedTextureRing::UploadPreparedCudaToSlot(
     size_t slot_index,
     int frame_index,
     const CudaDwabPreparedFrame& frame,
+    std::vector<uint8_t>* out_bc6_payload,
     std::wstring& error)
 {
     if (slot_index >= slots_.size())
@@ -655,6 +694,8 @@ bool D3D12SharedTextureRing::UploadPreparedCudaToSlot(
         error = L"Prepared frame dimensions do not match D3D12 shared ring.";
         return false;
     }
+    if (out_bc6_payload)
+        out_bc6_payload->clear();
 
     const auto started = std::chrono::high_resolution_clock::now();
     auto mark = started;
@@ -709,14 +750,14 @@ bool D3D12SharedTextureRing::UploadPreparedCudaToSlot(
             std::chrono::high_resolution_clock::now() - mark).count();
         last_bc6_dispatch_ms_ = 0.0;
 
-        Slot& slot = slots_[slot_index];
-        slot.info.frame_index = frame_index;
-        slot.info.ready = true;
-        slot.info.upload_serial = ++upload_count_;
-        last_upload_ms_ = std::chrono::duration<double, std::milli>(
-            std::chrono::high_resolution_clock::now() - started).count();
-        return true;
-    }
+    Slot& slot = slots_[slot_index];
+    slot.info.frame_index = frame_index;
+    slot.info.ready = true;
+    slot.info.upload_serial = ++upload_count_;
+    last_upload_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - started).count();
+    return true;
+}
 
     ShaderConstants constants {};
     constants.screen_size_rcp[0] = 1.0f / static_cast<float>(std::max(1, width_));
@@ -808,6 +849,15 @@ bool D3D12SharedTextureRing::UploadPreparedCudaToSlot(
     bc6_dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     bc6_dst.SubresourceIndex = 0;
     command_list_->CopyTextureRegion(&bc6_dst, 0, 0, 0, &bc6_src, nullptr);
+    if (out_bc6_payload)
+    {
+        if (!readback_buffer_)
+        {
+            error = L"BC6U readback buffer is not initialized.";
+            return false;
+        }
+        command_list_->CopyBufferRegion(readback_buffer_.Get(), 0, copy_buffer_.Get(), 0, copy_buffer_size_);
+    }
 
     D3D12_RESOURCE_BARRIER post[] {
         Transition(source_texture_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON),
@@ -823,6 +873,22 @@ bool D3D12SharedTextureRing::UploadPreparedCudaToSlot(
     last_gpu_wait_ms_ = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - mark).count();
     last_bc6_dispatch_ms_ = last_gpu_wait_ms_;
+    if (out_bc6_payload)
+    {
+        out_bc6_payload->resize(static_cast<size_t>(copy_buffer_size_));
+        void* mapped = nullptr;
+        D3D12_RANGE read_range { 0, static_cast<SIZE_T>(copy_buffer_size_) };
+        hr = readback_buffer_->Map(0, &read_range, &mapped);
+        if (FAILED(hr) || !mapped)
+        {
+            error = HresultMessage(L"Map(BC6H readback buffer)", hr);
+            out_bc6_payload->clear();
+            return false;
+        }
+        std::memcpy(out_bc6_payload->data(), mapped, static_cast<size_t>(copy_buffer_size_));
+        D3D12_RANGE written_range { 0, 0 };
+        readback_buffer_->Unmap(0, &written_range);
+    }
 
     Slot& slot = slots_[slot_index];
     slot.info.frame_index = frame_index;
@@ -831,4 +897,112 @@ bool D3D12SharedTextureRing::UploadPreparedCudaToSlot(
     last_upload_ms_ = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - started).count();
     return true;
+}
+
+bool D3D12SharedTextureRing::UploadBc6PayloadToSlot(
+    size_t slot_index,
+    int frame_index,
+    const std::vector<uint8_t>& bc6_payload,
+    std::wstring& error)
+{
+    if (output_format_ != OutputFormat::Bc6u)
+    {
+        error = L"BC6U payload promotion requested for non-BC6U output.";
+        return false;
+    }
+    if (slot_index >= slots_.size())
+    {
+        error = L"D3D12 shared texture slot out of range.";
+        return false;
+    }
+    if (!upload_buffer_ || bc6_payload.size() != static_cast<size_t>(copy_buffer_size_))
+    {
+        error = L"BC6U payload size does not match the D3D12 upload footprint.";
+        return false;
+    }
+
+    const auto started = std::chrono::high_resolution_clock::now();
+    if (!EnsureSlotCreated(slot_index, error))
+        return false;
+
+    void* mapped = nullptr;
+    D3D12_RANGE read_range { 0, 0 };
+    HRESULT hr = upload_buffer_->Map(0, &read_range, &mapped);
+    if (FAILED(hr) || !mapped)
+    {
+        error = HresultMessage(L"Map(BC6H payload upload buffer)", hr);
+        return false;
+    }
+    std::memcpy(mapped, bc6_payload.data(), bc6_payload.size());
+    D3D12_RANGE written_range { 0, static_cast<SIZE_T>(bc6_payload.size()) };
+    upload_buffer_->Unmap(0, &written_range);
+
+    hr = allocator_->Reset();
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"CommandAllocator Reset(BC6H payload)", hr);
+        return false;
+    }
+    hr = command_list_->Reset(allocator_.Get(), nullptr);
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"CommandList Reset(BC6H payload)", hr);
+        return false;
+    }
+
+    D3D12_RESOURCE_BARRIER pre = Transition(slots_[slot_index].texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    command_list_->ResourceBarrier(1, &pre);
+
+    D3D12_TEXTURE_COPY_LOCATION src {};
+    src.pResource = upload_buffer_.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint.Offset = 0;
+    src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_BC6H_UF16;
+    src.PlacedFootprint.Footprint.Width = static_cast<UINT>(width_);
+    src.PlacedFootprint.Footprint.Height = static_cast<UINT>(height_);
+    src.PlacedFootprint.Footprint.Depth = 1;
+    src.PlacedFootprint.Footprint.RowPitch = copy_row_pitch_;
+    D3D12_TEXTURE_COPY_LOCATION dst {};
+    dst.pResource = slots_[slot_index].texture.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0;
+    command_list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+    D3D12_RESOURCE_BARRIER post = Transition(slots_[slot_index].texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+    command_list_->ResourceBarrier(1, &post);
+
+    const auto mark = std::chrono::high_resolution_clock::now();
+    if (!ExecuteAndWait(error))
+        return false;
+    last_reconstruct_ms_ = 0.0;
+    last_cuda_copy_ms_ = 0.0;
+    last_bc6_dispatch_ms_ = 0.0;
+    last_gpu_wait_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - mark).count();
+
+    Slot& slot = slots_[slot_index];
+    slot.info.frame_index = frame_index;
+    slot.info.ready = true;
+    slot.info.upload_serial = ++upload_count_;
+    last_upload_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - started).count();
+    return true;
+}
+
+bool D3D12SharedTextureRing::EncodePreparedCudaToBc6Payload(
+    const CudaDwabPreparedFrame& frame,
+    std::vector<uint8_t>& out_bc6_payload,
+    std::wstring& error)
+{
+    if (output_format_ != OutputFormat::Bc6u)
+    {
+        error = L"BC6U RAM encoder requested for non-BC6U output.";
+        return false;
+    }
+    if (slots_.empty())
+    {
+        error = L"BC6U RAM encoder has no staging slot.";
+        return false;
+    }
+    return UploadPreparedCudaToSlot(0, -1, frame, &out_bc6_payload, error);
 }

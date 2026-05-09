@@ -81,6 +81,8 @@ struct Options
     bool hybrid_cache = true;
     int ram_cache_window = 0;
     int ram_cache_budget_percent = 50;
+    bool disk_bc6_cache = false;
+    std::filesystem::path disk_bc6_cache_dir;
     bool dxgi_stats = false;
     DisplayTransform display_transform = DisplayTransform::OcioAces13Srgb;
 };
@@ -368,6 +370,22 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.hybrid_cache = true;
         }
+        else if (arg == L"--disk-bc6-cache")
+        {
+            options.disk_bc6_cache = true;
+            if (i + 1 < argc && argv[i + 1][0] != L'-')
+                options.disk_bc6_cache_dir = argv[++i];
+        }
+        else if ((arg == L"--disk-bc6-cache-dir" || arg == L"--bc6-cache-dir") && i + 1 < argc)
+        {
+            options.disk_bc6_cache = true;
+            options.disk_bc6_cache_dir = argv[++i];
+        }
+        else if (arg == L"--no-disk-bc6-cache")
+        {
+            options.disk_bc6_cache = false;
+            options.disk_bc6_cache_dir.clear();
+        }
         else if (arg == L"--run-frames" && i + 1 < argc)
         {
             options.run_frames = std::max<int>(1, _wtoi(argv[++i]));
@@ -432,7 +450,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N] [--producer-upload-interval N]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--disk-bc6-cache [dir]] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N] [--producer-upload-interval N]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -469,6 +487,12 @@ bool LaunchSidecar(const Options& options, const std::wstring& stream_name, Proc
     command += options.hybrid_cache ? L" --hybrid-cache" : L" --no-hybrid-cache";
     if (options.texture_format == L"bc6u")
         command += (std::clamp(options.bc6_quality, 0, 1) == 0) ? L" --bc6u-fast" : L" --bc6u-normal";
+    if (options.disk_bc6_cache)
+    {
+        command += L" --disk-bc6-cache";
+        if (!options.disk_bc6_cache_dir.empty())
+            command += L" " + Quote(options.disk_bc6_cache_dir.wstring());
+    }
     if (!options.sidecar_trace_log_path.empty())
         command += L" --trace-log " + Quote(options.sidecar_trace_log_path.wstring());
 

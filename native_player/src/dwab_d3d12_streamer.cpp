@@ -14,12 +14,15 @@
 #include <chrono>
 #include <climits>
 #include <condition_variable>
+#include <cstdint>
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -90,6 +93,10 @@ struct State
     uint64_t resident_budget_percent = kDefaultResidentBudgetPercent;
     bool hybrid_cache_enabled = true;
     bool final_bc6_cache_enabled = false;
+    bool disk_bc6_cache_enabled = false;
+    std::filesystem::path disk_bc6_cache_dir;
+    std::atomic<int> disk_cache_hits { 0 };
+    std::atomic<int> disk_cache_writes { 0 };
     int ram_cache_window_frames = 0;
     uint64_t ram_cache_budget_percent = kDefaultRamCacheBudgetPercent;
     uint64_t ram_cache_budget_bytes = 0;
@@ -394,6 +401,43 @@ void EvictRamCacheLocked(uint64_t needed_bytes = 0)
     }
 }
 
+bool StoreFinalBc6PayloadLocked(
+    int frame_index,
+    const std::shared_ptr<std::vector<uint8_t>>& payload,
+    bool mark_ram_cached)
+{
+    if (frame_index < 0 ||
+        frame_index >= static_cast<int>(g.final_bc6_payloads.size()) ||
+        !payload ||
+        payload->empty())
+    {
+        return false;
+    }
+
+    const size_t index = static_cast<size_t>(frame_index);
+    if (g.final_bc6_bytes[index] > 0)
+    {
+        g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.final_bc6_bytes[index]);
+        g.final_bc6_bytes[index] = 0;
+    }
+    g.final_bc6_payloads[index].reset();
+
+    const uint64_t payload_bytes = static_cast<uint64_t>(payload->size());
+    EvictRamCacheLocked(payload_bytes);
+    if (g.ram_cache_budget_bytes != 0 &&
+        g.ram_cache_bytes + payload_bytes > g.ram_cache_budget_bytes)
+    {
+        return false;
+    }
+
+    g.final_bc6_payloads[index] = payload;
+    g.final_bc6_bytes[index] = payload_bytes;
+    g.ram_cache_bytes += payload_bytes;
+    if (mark_ram_cached)
+        g.states[index] = RamCached;
+    return true;
+}
+
 bool UploadPermitRequiredLocked()
 {
     return g.shared && g.uploads.load() >= PrefillWindowSize();
@@ -434,6 +478,133 @@ int ParseBc6Quality(const std::wstring& value)
 const wchar_t* Bc6QualityName()
 {
     return g.bc6_quality <= 0 ? L"fast" : L"normal";
+}
+
+constexpr uint32_t kDiskBc6Magic = 0x36434244u; // DBC6
+constexpr uint32_t kDiskBc6Version = 1;
+constexpr uint32_t kDiskBc6FormatBc6u = 1;
+
+struct DiskBc6Header
+{
+    uint32_t magic = kDiskBc6Magic;
+    uint32_t version = kDiskBc6Version;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t format = kDiskBc6FormatBc6u;
+    uint32_t quality = 0;
+    uint64_t source_size = 0;
+    int64_t source_mtime = 0;
+    uint64_t payload_bytes = 0;
+};
+
+bool SourceStamp(int frame_index, uint64_t& out_size, int64_t& out_mtime)
+{
+    if (frame_index < 0 || frame_index >= static_cast<int>(g.probe.files.size()))
+        return false;
+    std::error_code ec;
+    const auto& path = g.probe.files[static_cast<size_t>(frame_index)];
+    const uintmax_t size = std::filesystem::file_size(path, ec);
+    if (ec)
+        return false;
+    const auto mtime = std::filesystem::last_write_time(path, ec);
+    if (ec)
+        return false;
+    out_size = static_cast<uint64_t>(size);
+    out_mtime = static_cast<int64_t>(mtime.time_since_epoch().count());
+    return true;
+}
+
+std::filesystem::path DiskBc6PayloadPath(int frame_index)
+{
+    return g.disk_bc6_cache_dir / (std::to_wstring(frame_index) + L".bc6u");
+}
+
+std::shared_ptr<std::vector<uint8_t>> LoadDiskBc6Payload(int frame_index)
+{
+    if (!g.disk_bc6_cache_enabled ||
+        g.output_format != D3D12SharedTextureRing::OutputFormat::Bc6u ||
+        g.disk_bc6_cache_dir.empty())
+        return {};
+
+    uint64_t source_size = 0;
+    int64_t source_mtime = 0;
+    if (!SourceStamp(frame_index, source_size, source_mtime))
+        return {};
+
+    const std::filesystem::path path = DiskBc6PayloadPath(frame_index);
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        return {};
+
+    DiskBc6Header header {};
+    input.read(reinterpret_cast<char*>(&header), sizeof(header));
+    const uint64_t expected_bytes = g.ring.Bc6PayloadBytes();
+    if (!input ||
+        header.magic != kDiskBc6Magic ||
+        header.version != kDiskBc6Version ||
+        header.width != static_cast<uint32_t>(g.probe.first_frame.width) ||
+        header.height != static_cast<uint32_t>(g.probe.first_frame.height) ||
+        header.format != kDiskBc6FormatBc6u ||
+        header.quality != static_cast<uint32_t>(std::max(0, g.bc6_quality)) ||
+        header.source_size != source_size ||
+        header.source_mtime != source_mtime ||
+        header.payload_bytes == 0 ||
+        header.payload_bytes != expected_bytes ||
+        header.payload_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+    {
+        return {};
+    }
+
+    auto payload = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(header.payload_bytes));
+    input.read(reinterpret_cast<char*>(payload->data()), static_cast<std::streamsize>(payload->size()));
+    if (!input)
+        return {};
+    ++g.disk_cache_hits;
+    return payload;
+}
+
+void SaveDiskBc6Payload(int frame_index, const std::vector<uint8_t>& payload)
+{
+    if (!g.disk_bc6_cache_enabled ||
+        g.output_format != D3D12SharedTextureRing::OutputFormat::Bc6u ||
+        g.disk_bc6_cache_dir.empty() ||
+        payload.empty())
+        return;
+
+    uint64_t source_size = 0;
+    int64_t source_mtime = 0;
+    if (!SourceStamp(frame_index, source_size, source_mtime))
+        return;
+
+    std::error_code ec;
+    std::filesystem::create_directories(g.disk_bc6_cache_dir, ec);
+    if (ec)
+        return;
+
+    DiskBc6Header header {};
+    header.width = static_cast<uint32_t>(g.probe.first_frame.width);
+    header.height = static_cast<uint32_t>(g.probe.first_frame.height);
+    header.quality = static_cast<uint32_t>(std::max(0, g.bc6_quality));
+    header.source_size = source_size;
+    header.source_mtime = source_mtime;
+    header.payload_bytes = static_cast<uint64_t>(payload.size());
+
+    const std::filesystem::path path = DiskBc6PayloadPath(frame_index);
+    const std::filesystem::path temp_path = path.wstring() + L".tmp";
+    {
+        std::ofstream output(temp_path, std::ios::binary | std::ios::trunc);
+        if (!output)
+            return;
+        output.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        output.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+        if (!output)
+            return;
+    }
+    std::filesystem::remove(path, ec);
+    ec.clear();
+    std::filesystem::rename(temp_path, path, ec);
+    if (!ec)
+        ++g.disk_cache_writes;
 }
 
 int ForwardDistance(int from_frame, int to_frame)
@@ -876,6 +1047,26 @@ void PrepareWorker()
             }
         }
 
+        if (auto disk_payload = LoadDiskBc6Payload(frame_index))
+        {
+            bool accepted = false;
+            {
+                std::scoped_lock lock(g.mutex);
+                if (g.states[static_cast<size_t>(frame_index)] == Preparing)
+                {
+                    accepted = StoreFinalBc6PayloadLocked(frame_index, disk_payload, true);
+                    g.prepared_ready_time[static_cast<size_t>(frame_index)] = Clock::now();
+                    if (!accepted)
+                        g.states[static_cast<size_t>(frame_index)] = Missing;
+                }
+                g.free_slots.push_back(slot_id);
+            }
+            g.cv.notify_all();
+            g.free_cv.notify_one();
+            (void)accepted;
+            continue;
+        }
+
         std::wstring error;
         const bool ok = PrepareDwabFrameCudaInput(g.probe.files[static_cast<size_t>(frame_index)], g.chunk_threads, *frame, error);
         {
@@ -964,21 +1155,16 @@ void RamEncodeWorker()
         std::vector<uint8_t> bc6_payload;
         std::wstring error;
         const bool ok = frame && g.ram_encoder.EncodePreparedCudaToBc6Payload(*frame, bc6_payload, error);
+        std::shared_ptr<std::vector<uint8_t>> bc6_payload_shared;
+        if (ok && !bc6_payload.empty())
+            bc6_payload_shared = std::make_shared<std::vector<uint8_t>>(std::move(bc6_payload));
         {
             std::scoped_lock lock(g.mutex);
             const size_t index = static_cast<size_t>(frame_index);
-            if (ok && !bc6_payload.empty())
+            if (bc6_payload_shared)
             {
-                const uint64_t payload_bytes = static_cast<uint64_t>(bc6_payload.size());
-                EvictRamCacheLocked(payload_bytes);
-                if (g.ram_cache_budget_bytes == 0 || g.ram_cache_bytes + payload_bytes <= g.ram_cache_budget_bytes)
+                if (StoreFinalBc6PayloadLocked(frame_index, bc6_payload_shared, true))
                 {
-                    if (g.final_bc6_bytes[index] > 0)
-                        g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.final_bc6_bytes[index]);
-                    g.final_bc6_payloads[index] = std::make_shared<std::vector<uint8_t>>(std::move(bc6_payload));
-                    g.final_bc6_bytes[index] = payload_bytes;
-                    g.ram_cache_bytes += payload_bytes;
-                    g.states[index] = RamCached;
                     g.prepared_ready_time[index] = prepared_at;
                 }
                 else
@@ -998,6 +1184,8 @@ void RamEncodeWorker()
             if (prep_slot >= 0)
                 g.free_slots.push_back(prep_slot);
         }
+        if (bc6_payload_shared)
+            SaveDiskBc6Payload(frame_index, *bc6_payload_shared);
         g.cv.notify_all();
         g.free_cv.notify_one();
     }
@@ -1101,7 +1289,7 @@ void UploadWorker()
                 ring_slot,
                 frame_index,
                 *frame,
-                nullptr,
+                g.final_bc6_cache_enabled ? &new_bc6_payload : nullptr,
                 error));
         const double reconstruct_ms = g.ring.LastReconstructMs();
         const double cuda_copy_ms = g.ring.LastCudaCopyMs();
@@ -1110,6 +1298,9 @@ void UploadWorker()
         double publish_ms = 0.0;
         double prepare_to_resident_ms = 0.0;
         int resident_after = 0;
+        std::shared_ptr<std::vector<uint8_t>> new_bc6_payload_shared;
+        if (ok && !new_bc6_payload.empty())
+            new_bc6_payload_shared = std::make_shared<std::vector<uint8_t>>(std::move(new_bc6_payload));
         {
             std::scoped_lock lock(g.mutex);
             if (ok)
@@ -1128,28 +1319,9 @@ void UploadWorker()
                 }
                 if (frame_index >= 0 && frame_index < static_cast<int>(g.frame_to_slot.size()))
                     g.frame_to_slot[static_cast<size_t>(frame_index)] = static_cast<int>(ring_slot);
-                if (!new_bc6_payload.empty() && frame_index >= 0 && frame_index < static_cast<int>(g.final_bc6_payloads.size()))
+                if (new_bc6_payload_shared && frame_index >= 0 && frame_index < static_cast<int>(g.final_bc6_payloads.size()))
                 {
-                    const size_t frame_slot = static_cast<size_t>(frame_index);
-                    if (g.final_bc6_bytes[frame_slot] > 0)
-                    {
-                        g.ram_cache_bytes -= std::min(g.ram_cache_bytes, g.final_bc6_bytes[frame_slot]);
-                        g.final_bc6_bytes[frame_slot] = 0;
-                    }
-                    g.final_bc6_payloads[frame_slot].reset();
-                    const uint64_t payload_bytes = static_cast<uint64_t>(new_bc6_payload.size());
-                    EvictRamCacheLocked(payload_bytes);
-                    if (g.ram_cache_budget_bytes == 0 || g.ram_cache_bytes + payload_bytes <= g.ram_cache_budget_bytes)
-                    {
-                        g.final_bc6_payloads[frame_slot] = std::make_shared<std::vector<uint8_t>>(std::move(new_bc6_payload));
-                        g.final_bc6_bytes[frame_slot] = payload_bytes;
-                        g.ram_cache_bytes += payload_bytes;
-                    }
-                    else
-                    {
-                        g.final_bc6_payloads[frame_slot].reset();
-                        g.final_bc6_bytes[frame_slot] = 0;
-                    }
+                    StoreFinalBc6PayloadLocked(frame_index, new_bc6_payload_shared, false);
                 }
                 g.states[static_cast<size_t>(frame_index)] = Resident;
                 ++g.uploads;
@@ -1172,6 +1344,8 @@ void UploadWorker()
                 g.free_slots.push_back(prep_slot);
         }
         g.free_cv.notify_one();
+        if (new_bc6_payload_shared)
+            SaveDiskBc6Payload(frame_index, *new_bc6_payload_shared);
         if (ok && frame)
         {
             TraceUploadRow(
@@ -1305,6 +1479,22 @@ int wmain(int argc, wchar_t** argv)
         {
             g.hybrid_cache_enabled = true;
         }
+        else if (arg == L"--disk-bc6-cache")
+        {
+            g.disk_bc6_cache_enabled = true;
+            if ((i + 1) < argc && argv[i + 1][0] != L'-')
+                g.disk_bc6_cache_dir = argv[++i];
+        }
+        else if ((arg == L"--disk-bc6-cache-dir" || arg == L"--bc6-cache-dir") && (i + 1) < argc)
+        {
+            g.disk_bc6_cache_enabled = true;
+            g.disk_bc6_cache_dir = argv[++i];
+        }
+        else if (arg == L"--no-disk-bc6-cache")
+        {
+            g.disk_bc6_cache_enabled = false;
+            g.disk_bc6_cache_dir.clear();
+        }
         else if (arg == L"--trace-log" && (i + 1) < argc)
         {
             g.trace_log_path = argv[++i];
@@ -1329,6 +1519,7 @@ int wmain(int argc, wchar_t** argv)
                << L" activeWindow=" << g.active_window_slots
                << L" vramBudgetPercent=" << g.resident_budget_percent
                << L" hybridCache=" << (g.hybrid_cache_enabled ? L"true" : L"false")
+               << L" diskBc6Cache=" << (g.disk_bc6_cache_enabled ? L"true" : L"false")
                << L" ramCacheWindow=" << g.ram_cache_window_frames
                << L" ramCacheBudgetPercent=" << g.ram_cache_budget_percent
                << L" parentPid=" << g.parent_pid << L"\n";
@@ -1351,6 +1542,38 @@ int wmain(int argc, wchar_t** argv)
     }
     std::wcerr << L"probe ok frames=" << g.probe.files.size()
                << L" size=" << g.probe.first_frame.width << L"x" << g.probe.first_frame.height << L"\n";
+    if (g.disk_bc6_cache_enabled)
+    {
+        if (g.output_format != D3D12SharedTextureRing::OutputFormat::Bc6u)
+        {
+            std::wcerr << L"warning: disk BC6 cache requires BC6U output; disabling disk cache\n";
+            g.disk_bc6_cache_enabled = false;
+        }
+        else
+        {
+            if (g.disk_bc6_cache_dir.empty())
+            {
+                g.disk_bc6_cache_dir =
+                    folder /
+                    L".dwab_bc6_cache" /
+                    (std::to_wstring(g.probe.first_frame.width) + L"x" +
+                     std::to_wstring(g.probe.first_frame.height) + L"_q" +
+                     std::to_wstring(std::max(0, g.bc6_quality)));
+            }
+            std::error_code ec;
+            std::filesystem::create_directories(g.disk_bc6_cache_dir, ec);
+            if (ec)
+            {
+                std::wcerr << L"warning: could not create disk BC6 cache dir "
+                           << g.disk_bc6_cache_dir.wstring() << L"; disabling disk cache\n";
+                g.disk_bc6_cache_enabled = false;
+            }
+            else
+            {
+                std::wcerr << L"disk BC6 cache dir=" << g.disk_bc6_cache_dir.wstring() << L"\n";
+            }
+        }
+    }
 
     const std::wstring stream_name = MakeStreamName(folder);
     const dwab_stream::TextureFormat protocol_format = ProtocolTextureFormat();
@@ -1527,10 +1750,12 @@ int wmain(int argc, wchar_t** argv)
                        << L" uploadMs=" << g.ring.LastUploadMs()
                        << L" reconstructMs=" << g.ring.LastReconstructMs()
                        << L" cudaCopyMs=" << g.ring.LastCudaCopyMs()
-                       << L" bc6GpuWaitMs=" << g.ring.LastBc6DispatchMs()
-                       << L" ramCached=" << ram_cached
-                       << L" ramMiB=" << ram_mib
-                       << L"\n";
+                      << L" bc6GpuWaitMs=" << g.ring.LastBc6DispatchMs()
+                      << L" ramCached=" << ram_cached
+                      << L" ramMiB=" << ram_mib
+                      << L" diskHits=" << g.disk_cache_hits.load()
+                      << L" diskWrites=" << g.disk_cache_writes.load()
+                      << L"\n";
         }
         if (!serve && uploaded >= std::min<int>(max_frames, static_cast<int>(g.probe.files.size())))
             break;

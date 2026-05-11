@@ -61,7 +61,7 @@ struct Options
     int warmup_ms = -1;
     bool update_title = false;
     UINT sync_interval = 1;
-    bool software_pace = false;
+    bool software_pace = true;
     bool wait_frame_latency = false;
     bool cache_only = false;
     bool fullscreen = false;
@@ -76,7 +76,7 @@ struct Options
     int active_window = 0;
     int chunk_threads = 12;
     int producer_runway = -1;
-    int producer_upload_interval = 2;
+    int producer_upload_interval = 1;
     int vram_budget_percent = 90;
     bool hybrid_cache = true;
     int ram_cache_window = 0;
@@ -596,7 +596,9 @@ void PermitProducerUploads(dwab_stream::SharedState& shared, uint32_t count = 1)
 {
     if (count == 0)
         return;
-    shared.upload_permit_serial += count;
+    const uint64_t outstanding = shared.upload_permit_serial - shared.upload_consumed_serial;
+    if (outstanding < count)
+        shared.upload_permit_serial += count - static_cast<uint32_t>(outstanding);
     MemoryBarrier();
 }
 
@@ -2735,14 +2737,10 @@ int wmain(int argc, wchar_t** argv)
             {
                 const int total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
                 const int next_frame = WrapFrame(app.current_frame + 1, total);
-                int next_slot = CachedReadySlot(next_frame);
-                bool next_ready = next_slot >= 0;
-                if (!next_ready)
-                {
-                    dwab_stream::SlotState live_slot {};
-                    next_slot = FindLiveReadySlotAndCache(next_frame, live_slot, 0);
-                    next_ready = next_slot >= 0;
-                }
+                RequestFrame(*app.stream.shared, next_frame);
+                SetProducerPaused(*app.stream.shared, false);
+                PermitProducerUploads(*app.stream.shared, 4);
+
                 if (app.options.software_pace)
                 {
                     WaitForPlaybackDeadline(next_present_time);
@@ -2760,14 +2758,18 @@ int wmain(int argc, wchar_t** argv)
                 {
                     app.last_wait_latency_ms = 0.0;
                 }
+
+                int next_slot = CachedReadySlot(next_frame);
+                bool next_ready = next_slot >= 0;
+                if (!next_ready)
+                {
+                    dwab_stream::SlotState live_slot {};
+                    next_slot = FindLiveReadySlotAndCache(next_frame, live_slot, 1);
+                    next_ready = next_slot >= 0;
+                }
                 const int frame_to_render = next_ready ? next_frame : app.current_frame;
                 const int render_slot = next_ready ? next_slot : CachedReadySlot(app.current_frame);
-                const int producer_frame = next_ready ? WrapFrame(frame_to_render + 1, total) : next_frame;
-                const bool runway_ready = next_ready &&
-                    app.options.producer_runway > 0 &&
-                    CachedReadySlot(WrapFrame(frame_to_render + app.options.producer_runway, total)) >= 0;
-                SetProducerPaused(*app.stream.shared, runway_ready);
-                app.pending_producer_frame = runway_ready ? -1 : producer_frame;
+                app.pending_producer_frame = -1;
                 app.last_presented = RenderCachedFrameSlot(frame_to_render, render_slot, !next_ready);
                 if (!next_ready)
                     ++app.underruns;
@@ -2776,20 +2778,6 @@ int wmain(int argc, wchar_t** argv)
                     ++app.underruns;
                     app.pending_producer_frame = -1;
                     Sleep(0);
-                }
-                else if (!app.permit_before_present && app.pending_producer_frame >= 0)
-                {
-                    const int producer_interval = std::max(1, app.options.producer_upload_interval);
-                    const bool cadence_ready = !next_ready ||
-                        producer_interval <= 1 ||
-                        (++app.producer_upload_tick % static_cast<uint64_t>(producer_interval)) == 0;
-                    if (cadence_ready)
-                    {
-                        SetProducerPaused(*app.stream.shared, false);
-                        RequestFrame(*app.stream.shared, app.pending_producer_frame);
-                        PermitProducerUploads(*app.stream.shared, 1);
-                    }
-                    app.pending_producer_frame = -1;
                 }
                 if (app.options.software_pace)
                 {

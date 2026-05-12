@@ -13,6 +13,9 @@
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#if EXR_PLAYER_HAS_DIRECTSTORAGE
+#pragma comment(lib, "dstorage.lib")
+#endif
 
 namespace
 {
@@ -65,7 +68,17 @@ std::wstring SafeName(std::wstring text)
 std::wstring LeafStreamName(const std::wstring& stream_name)
 {
     const size_t slash = stream_name.find_last_of(L"\\/");
-    return SafeName(slash == std::wstring::npos ? stream_name : stream_name.substr(slash + 1));
+    std::wstring leaf = SafeName(slash == std::wstring::npos ? stream_name : stream_name.substr(slash + 1));
+    constexpr wchar_t kTexturePrefix[] = L"Local\\DwabTexture_";
+    constexpr size_t kTexturePrefixChars = (sizeof(kTexturePrefix) / sizeof(kTexturePrefix[0])) - 1;
+    const size_t max_leaf =
+        (dwab_stream::kMaxNameChars - 1) -
+        kTexturePrefixChars -
+        1 -
+        std::to_wstring(dwab_stream::kMaxSlots - 1).size();
+    if (leaf.size() > max_leaf)
+        leaf.resize(max_leaf);
+    return leaf;
 }
 
 bool ValidateProtocolNameLength(const std::wstring& name, std::wstring& error)
@@ -203,6 +216,20 @@ void D3D12SharedTextureRing::Shutdown()
         CloseHandle(source_shared_handle_);
         source_shared_handle_ = nullptr;
     }
+#if EXR_PLAYER_HAS_DIRECTSTORAGE
+    if (dstorage_queue_)
+        dstorage_queue_->Close();
+    dstorage_status_.Reset();
+    dstorage_queue_.Reset();
+    dstorage_factory_.Reset();
+    dstorage_fence_.Reset();
+    if (dstorage_fence_event_)
+    {
+        CloseHandle(dstorage_fence_event_);
+        dstorage_fence_event_ = nullptr;
+    }
+    dstorage_fence_value_ = 0;
+#endif
     for (Slot& slot : slots_)
     {
         if (slot.shared_handle)
@@ -215,6 +242,11 @@ void D3D12SharedTextureRing::Shutdown()
     }
     slots_.clear();
     constant_buffer_.Reset();
+    dds_repack_pipeline_state_.Reset();
+    dds_repack_root_signature_.Reset();
+    dstorage_batch_tight_buffers_.clear();
+    dstorage_padded_buffer_.Reset();
+    dstorage_tight_buffer_.Reset();
     upload_buffer_.Reset();
     readback_buffer_.Reset();
     copy_buffer_.Reset();
@@ -905,6 +937,27 @@ bool D3D12SharedTextureRing::UploadBc6PayloadToSlot(
     const std::vector<uint8_t>& bc6_payload,
     std::wstring& error)
 {
+    if (bc6_payload.size() != static_cast<size_t>(copy_buffer_size_))
+    {
+        error = L"BC6U payload size does not match the D3D12 upload footprint.";
+        return false;
+    }
+    return UploadBc6PayloadToSlot(
+        slot_index,
+        frame_index,
+        [&bc6_payload](void* dst, size_t byte_count, std::wstring&) {
+            std::memcpy(dst, bc6_payload.data(), byte_count);
+            return true;
+        },
+        error);
+}
+
+bool D3D12SharedTextureRing::UploadBc6PayloadToSlot(
+    size_t slot_index,
+    int frame_index,
+    const std::function<bool(void* dst, size_t byte_count, std::wstring& error)>& fill_upload_buffer,
+    std::wstring& error)
+{
     if (output_format_ != OutputFormat::Bc6u)
     {
         error = L"BC6U payload promotion requested for non-BC6U output.";
@@ -915,7 +968,7 @@ bool D3D12SharedTextureRing::UploadBc6PayloadToSlot(
         error = L"D3D12 shared texture slot out of range.";
         return false;
     }
-    if (!upload_buffer_ || bc6_payload.size() != static_cast<size_t>(copy_buffer_size_))
+    if (!upload_buffer_ || copy_buffer_size_ == 0)
     {
         error = L"BC6U payload size does not match the D3D12 upload footprint.";
         return false;
@@ -933,8 +986,15 @@ bool D3D12SharedTextureRing::UploadBc6PayloadToSlot(
         error = HresultMessage(L"Map(BC6H payload upload buffer)", hr);
         return false;
     }
-    std::memcpy(mapped, bc6_payload.data(), bc6_payload.size());
-    D3D12_RANGE written_range { 0, static_cast<SIZE_T>(bc6_payload.size()) };
+    if (!fill_upload_buffer(mapped, static_cast<size_t>(copy_buffer_size_), error))
+    {
+        D3D12_RANGE written_range { 0, 0 };
+        upload_buffer_->Unmap(0, &written_range);
+        if (error.empty())
+            error = L"BC6U upload buffer fill failed.";
+        return false;
+    }
+    D3D12_RANGE written_range { 0, static_cast<SIZE_T>(copy_buffer_size_) };
     upload_buffer_->Unmap(0, &written_range);
 
     hr = allocator_->Reset();
@@ -987,6 +1047,776 @@ bool D3D12SharedTextureRing::UploadBc6PayloadToSlot(
     last_upload_ms_ = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - started).count();
     return true;
+}
+
+bool D3D12SharedTextureRing::EnsureDirectStorage(std::wstring& error)
+{
+#if EXR_PLAYER_HAS_DIRECTSTORAGE
+    if (dstorage_factory_ && dstorage_queue_ && dstorage_status_ && dstorage_fence_ && dstorage_fence_event_)
+        return true;
+
+    HRESULT hr = DStorageGetFactory(IID_PPV_ARGS(dstorage_factory_.ReleaseAndGetAddressOf()));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"DStorageGetFactory", hr);
+        return false;
+    }
+
+    hr = dstorage_factory_->SetStagingBufferSize(static_cast<UINT32>(std::max<uint64_t>(copy_buffer_size_, 32ull * 1024ull * 1024ull)));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"IDStorageFactory::SetStagingBufferSize", hr);
+        return false;
+    }
+
+    DSTORAGE_QUEUE_DESC desc {};
+    desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+    desc.Capacity = DSTORAGE_MAX_QUEUE_CAPACITY;
+    desc.Priority = DSTORAGE_PRIORITY_NORMAL;
+    desc.Name = "DWAB DDS DirectStorage";
+    desc.Device = device_.Get();
+    hr = dstorage_factory_->CreateQueue(&desc, IID_PPV_ARGS(dstorage_queue_.ReleaseAndGetAddressOf()));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"IDStorageFactory::CreateQueue", hr);
+        return false;
+    }
+
+    hr = dstorage_factory_->CreateStatusArray(1, "DWAB DDS status", IID_PPV_ARGS(dstorage_status_.ReleaseAndGetAddressOf()));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"IDStorageFactory::CreateStatusArray", hr);
+        return false;
+    }
+
+    hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(dstorage_fence_.ReleaseAndGetAddressOf()));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"CreateFence(DirectStorage)", hr);
+        return false;
+    }
+    dstorage_fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!dstorage_fence_event_)
+    {
+        error = L"CreateEventW(DirectStorage fence) failed.";
+        return false;
+    }
+    dstorage_fence_value_ = 0;
+    return true;
+#else
+    error = L"DirectStorage SDK is not available in this build.";
+    return false;
+#endif
+}
+
+bool D3D12SharedTextureRing::PrimeDirectStorage(std::wstring& error)
+{
+    if (!EnsureDirectStorage(error))
+        return false;
+    if (output_format_ == OutputFormat::Bc6u)
+    {
+        const uint64_t tight_row_pitch = static_cast<uint64_t>(block_width_) * 16ull;
+        const uint64_t tight_payload_bytes = tight_row_pitch * static_cast<uint64_t>(block_height_);
+        if (tight_payload_bytes != copy_buffer_size_)
+            return EnsureDdsRepackResources(tight_payload_bytes, error);
+    }
+    return true;
+}
+
+bool D3D12SharedTextureRing::EnsureDdsRepackResources(uint64_t tight_payload_bytes, std::wstring& error)
+{
+    if (output_format_ != OutputFormat::Bc6u)
+    {
+        error = L"DDS repack requested for non-BC6U output.";
+        return false;
+    }
+    if (tight_payload_bytes == 0 || tight_payload_bytes > copy_buffer_size_)
+    {
+        error = L"DDS tight payload is larger than the D3D12 copy footprint.";
+        return false;
+    }
+    if (dstorage_tight_buffer_ && dstorage_padded_buffer_ && dds_repack_root_signature_ && dds_repack_pipeline_state_)
+        return true;
+
+    D3D12_HEAP_PROPERTIES heap {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC tight_desc {};
+    tight_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    tight_desc.Width = copy_buffer_size_;
+    tight_desc.Height = 1;
+    tight_desc.DepthOrArraySize = 1;
+    tight_desc.MipLevels = 1;
+    tight_desc.SampleDesc.Count = 1;
+    tight_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    HRESULT hr = device_->CreateCommittedResource(
+        &heap,
+        D3D12_HEAP_FLAG_NONE,
+        &tight_desc,
+        D3D12_RESOURCE_STATE_COMMON,
+        nullptr,
+        IID_PPV_ARGS(dstorage_tight_buffer_.ReleaseAndGetAddressOf()));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"CreateCommittedResource(DDS tight buffer)", hr);
+        return false;
+    }
+
+    D3D12_RESOURCE_DESC padded_desc = tight_desc;
+    padded_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    hr = device_->CreateCommittedResource(
+        &heap,
+        D3D12_HEAP_FLAG_NONE,
+        &padded_desc,
+        D3D12_RESOURCE_STATE_COMMON,
+        nullptr,
+        IID_PPV_ARGS(dstorage_padded_buffer_.ReleaseAndGetAddressOf()));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"CreateCommittedResource(DDS padded buffer)", hr);
+        return false;
+    }
+
+    const char* shader = R"(
+ByteAddressBuffer gSrc : register(t0);
+RWByteAddressBuffer gDst : register(u0);
+cbuffer Constants : register(b0)
+{
+    uint blocksX;
+    uint srcRowWords;
+    uint dstRowWords;
+    uint rows;
+};
+
+[numthreads(256, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID)
+{
+    uint blockX = tid.x;
+    uint row = tid.y;
+    if (blockX >= blocksX || row >= rows)
+        return;
+
+    uint srcWord = row * srcRowWords + blockX * 4;
+    uint dstWord = row * dstRowWords + blockX * 4;
+    gDst.Store4(dstWord * 4, gSrc.Load4(srcWord * 4));
+}
+)";
+
+    Microsoft::WRL::ComPtr<ID3DBlob> shader_blob;
+    Microsoft::WRL::ComPtr<ID3DBlob> errors;
+    hr = D3DCompile(
+        shader,
+        std::strlen(shader),
+        "dds_repack_cs",
+        nullptr,
+        nullptr,
+        "main",
+        "cs_5_0",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        0,
+        shader_blob.GetAddressOf(),
+        errors.GetAddressOf());
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"D3DCompile(DDS repack)", hr) + L": " + BlobMessage(errors.Get());
+        return false;
+    }
+
+    D3D12_ROOT_PARAMETER parameters[3] {};
+    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[0].Constants.ShaderRegister = 0;
+    parameters[0].Constants.Num32BitValues = 4;
+    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[1].Descriptor.ShaderRegister = 0;
+    parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    parameters[2].Descriptor.ShaderRegister = 0;
+
+    D3D12_ROOT_SIGNATURE_DESC root_desc {};
+    root_desc.NumParameters = _countof(parameters);
+    root_desc.pParameters = parameters;
+
+    Microsoft::WRL::ComPtr<ID3DBlob> signature;
+    hr = D3D12SerializeRootSignature(
+        &root_desc,
+        D3D_ROOT_SIGNATURE_VERSION_1,
+        signature.GetAddressOf(),
+        errors.ReleaseAndGetAddressOf());
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"D3D12SerializeRootSignature(DDS repack)", hr) + L": " + BlobMessage(errors.Get());
+        return false;
+    }
+
+    hr = device_->CreateRootSignature(
+        0,
+        signature->GetBufferPointer(),
+        signature->GetBufferSize(),
+        IID_PPV_ARGS(dds_repack_root_signature_.ReleaseAndGetAddressOf()));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"CreateRootSignature(DDS repack)", hr);
+        return false;
+    }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso {};
+    pso.pRootSignature = dds_repack_root_signature_.Get();
+    pso.CS.pShaderBytecode = shader_blob->GetBufferPointer();
+    pso.CS.BytecodeLength = shader_blob->GetBufferSize();
+    hr = device_->CreateComputePipelineState(&pso, IID_PPV_ARGS(dds_repack_pipeline_state_.ReleaseAndGetAddressOf()));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"CreateComputePipelineState(DDS repack)", hr);
+        return false;
+    }
+    return true;
+}
+
+bool D3D12SharedTextureRing::EnsureDdsBatchTightBuffers(size_t count, uint64_t tight_payload_bytes, std::wstring& error)
+{
+    if (count <= dstorage_batch_tight_buffers_.size())
+        return true;
+    if (tight_payload_bytes == 0 || tight_payload_bytes > copy_buffer_size_)
+    {
+        error = L"DDS tight payload is invalid for batch DirectStorage.";
+        return false;
+    }
+
+    D3D12_HEAP_PROPERTIES heap {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+    D3D12_RESOURCE_DESC desc {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = copy_buffer_size_;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    while (dstorage_batch_tight_buffers_.size() < count)
+    {
+        Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+        HRESULT hr = device_->CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            nullptr,
+            IID_PPV_ARGS(buffer.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CreateCommittedResource(DDS batch tight buffer)", hr);
+            return false;
+        }
+        dstorage_batch_tight_buffers_.push_back(std::move(buffer));
+    }
+    return true;
+}
+
+bool D3D12SharedTextureRing::UploadBc6DdsFileToSlot(
+    size_t slot_index,
+    int frame_index,
+    const std::filesystem::path& path,
+    uint64_t payload_offset,
+    uint64_t payload_bytes,
+    std::wstring& error)
+{
+#if EXR_PLAYER_HAS_DIRECTSTORAGE
+    if (output_format_ != OutputFormat::Bc6u)
+    {
+        error = L"DirectStorage DDS upload requested for non-BC6U output.";
+        return false;
+    }
+    if (slot_index >= slots_.size())
+    {
+        error = L"D3D12 shared texture slot out of range.";
+        return false;
+    }
+    if (payload_bytes == 0 || payload_bytes > copy_buffer_size_ || payload_bytes > UINT32_MAX)
+    {
+        error = L"DDS payload size is invalid for the DirectStorage BC6U path.";
+        return false;
+    }
+
+    const auto started = std::chrono::high_resolution_clock::now();
+    last_dds_slot_create_ms_ = 0.0;
+    last_dds_setup_ms_ = 0.0;
+    last_dstorage_open_ms_ = 0.0;
+    last_dstorage_submit_ms_ = 0.0;
+    last_dstorage_wait_ms_ = 0.0;
+    last_dds_repack_encode_ms_ = 0.0;
+    last_dds_execute_wait_ms_ = 0.0;
+    last_dds_direct_texture_upload_ = false;
+
+    auto stage_started = std::chrono::high_resolution_clock::now();
+    if (!EnsureSlotCreated(slot_index, error))
+        return false;
+    last_dds_slot_create_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - stage_started).count();
+
+    const uint64_t tight_row_pitch = static_cast<uint64_t>(block_width_) * 16ull;
+    const uint64_t tight_payload_bytes = tight_row_pitch * static_cast<uint64_t>(block_height_);
+    const bool direct_texture_request = payload_bytes == copy_buffer_size_;
+    const bool tight_repack_request = payload_bytes == tight_payload_bytes;
+    last_dds_direct_texture_upload_ = direct_texture_request;
+    if (!direct_texture_request && !tight_repack_request)
+    {
+        error = L"DDS payload is neither a tight BC6U payload nor a D3D12 copy footprint.";
+        return false;
+    }
+    stage_started = std::chrono::high_resolution_clock::now();
+    if (!EnsureDirectStorage(error))
+        return false;
+    if (tight_repack_request && !EnsureDdsRepackResources(payload_bytes, error))
+        return false;
+    last_dds_setup_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - stage_started).count();
+
+    Microsoft::WRL::ComPtr<IDStorageFile> file;
+    stage_started = std::chrono::high_resolution_clock::now();
+    HRESULT hr = dstorage_factory_->OpenFile(path.c_str(), IID_PPV_ARGS(file.GetAddressOf()));
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"IDStorageFactory::OpenFile", hr);
+        return false;
+    }
+    last_dstorage_open_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - stage_started).count();
+
+    DSTORAGE_REQUEST request {};
+    request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+    request.Options.DestinationType = direct_texture_request
+        ? DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION
+        : DSTORAGE_REQUEST_DESTINATION_BUFFER;
+    request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+    request.Source.File.Source = file.Get();
+    request.Source.File.Offset = payload_offset;
+    request.Source.File.Size = static_cast<UINT32>(payload_bytes);
+    if (direct_texture_request)
+    {
+        request.Destination.Texture.Resource = slots_[slot_index].texture.Get();
+        request.Destination.Texture.SubresourceIndex = 0;
+        request.Destination.Texture.Region = D3D12_BOX {
+            0,
+            0,
+            0,
+            static_cast<UINT>(width_),
+            static_cast<UINT>(height_),
+            1
+        };
+    }
+    else
+    {
+        request.Destination.Buffer.Resource = dstorage_tight_buffer_.Get();
+        request.Destination.Buffer.Offset = 0;
+        request.Destination.Buffer.Size = static_cast<UINT32>(payload_bytes);
+    }
+    request.UncompressedSize = static_cast<UINT32>(payload_bytes);
+    request.CancellationTag = static_cast<UINT64>(std::max(frame_index, 0));
+    request.Name = direct_texture_request ? "DDS BC6U texture upload" : "DDS BC6U tight upload";
+
+    const UINT64 signal_value = ++dstorage_fence_value_;
+    stage_started = std::chrono::high_resolution_clock::now();
+    dstorage_queue_->EnqueueRequest(&request);
+    dstorage_queue_->EnqueueStatus(dstorage_status_.Get(), 0);
+    dstorage_queue_->EnqueueSignal(dstorage_fence_.Get(), signal_value);
+    dstorage_queue_->Submit();
+    last_dstorage_submit_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - stage_started).count();
+
+    const auto wait_started = std::chrono::high_resolution_clock::now();
+    if (dstorage_fence_->GetCompletedValue() < signal_value)
+    {
+        hr = dstorage_fence_->SetEventOnCompletion(signal_value, dstorage_fence_event_);
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"SetEventOnCompletion(DirectStorage)", hr);
+            return false;
+        }
+        WaitForSingleObject(dstorage_fence_event_, INFINITE);
+    }
+    last_dstorage_wait_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - wait_started).count();
+
+    hr = dstorage_status_->GetHResult(0);
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"DirectStorage DDS request", hr);
+        return false;
+    }
+
+    if (tight_repack_request)
+    {
+        stage_started = std::chrono::high_resolution_clock::now();
+        hr = allocator_->Reset();
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CommandAllocator Reset(DDS repack)", hr);
+            return false;
+        }
+        hr = command_list_->Reset(allocator_.Get(), dds_repack_pipeline_state_.Get());
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CommandList Reset(DDS repack)", hr);
+            return false;
+        }
+
+        D3D12_RESOURCE_BARRIER pre[] {
+            Transition(dstorage_tight_buffer_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            Transition(dstorage_padded_buffer_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+        };
+        command_list_->ResourceBarrier(_countof(pre), pre);
+
+        struct RepackConstants
+        {
+            uint32_t blocks_x = 0;
+            uint32_t src_row_words = 0;
+            uint32_t dst_row_words = 0;
+            uint32_t rows = 0;
+        };
+        const RepackConstants constants {
+            static_cast<uint32_t>(block_width_),
+            static_cast<uint32_t>(tight_row_pitch / 4ull),
+            static_cast<uint32_t>(copy_row_pitch_ / 4u),
+            static_cast<uint32_t>(block_height_)
+        };
+        command_list_->SetPipelineState(dds_repack_pipeline_state_.Get());
+        command_list_->SetComputeRootSignature(dds_repack_root_signature_.Get());
+        command_list_->SetComputeRoot32BitConstants(0, 4, &constants, 0);
+        command_list_->SetComputeRootShaderResourceView(1, dstorage_tight_buffer_->GetGPUVirtualAddress());
+        command_list_->SetComputeRootUnorderedAccessView(2, dstorage_padded_buffer_->GetGPUVirtualAddress());
+        command_list_->Dispatch((constants.blocks_x + 255u) / 256u, constants.rows, 1);
+
+        D3D12_RESOURCE_BARRIER after_compute[3] {};
+        after_compute[0] = Transition(dstorage_tight_buffer_.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        after_compute[1] = Transition(dstorage_padded_buffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        after_compute[2] = Transition(slots_[slot_index].texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        command_list_->ResourceBarrier(_countof(after_compute), after_compute);
+
+        D3D12_TEXTURE_COPY_LOCATION src {};
+        src.pResource = dstorage_padded_buffer_.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset = 0;
+        src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_BC6H_UF16;
+        src.PlacedFootprint.Footprint.Width = static_cast<UINT>(width_);
+        src.PlacedFootprint.Footprint.Height = static_cast<UINT>(height_);
+        src.PlacedFootprint.Footprint.Depth = 1;
+        src.PlacedFootprint.Footprint.RowPitch = copy_row_pitch_;
+
+        D3D12_TEXTURE_COPY_LOCATION dst {};
+        dst.pResource = slots_[slot_index].texture.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = 0;
+        command_list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+        D3D12_RESOURCE_BARRIER post[] {
+            Transition(slots_[slot_index].texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            Transition(dstorage_padded_buffer_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)
+        };
+        command_list_->ResourceBarrier(_countof(post), post);
+        last_dds_repack_encode_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - stage_started).count();
+
+        stage_started = std::chrono::high_resolution_clock::now();
+        if (!ExecuteAndWait(error))
+            return false;
+        last_dds_execute_wait_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - stage_started).count();
+    }
+
+    Slot& slot = slots_[slot_index];
+    slot.info.frame_index = frame_index;
+    slot.info.ready = true;
+    slot.info.upload_serial = ++upload_count_;
+    last_reconstruct_ms_ = 0.0;
+    last_cuda_copy_ms_ = 0.0;
+    last_bc6_dispatch_ms_ = 0.0;
+    last_gpu_wait_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - wait_started).count();
+    last_upload_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - started).count();
+    return true;
+#else
+    (void)slot_index;
+    (void)frame_index;
+    (void)path;
+    (void)payload_offset;
+    (void)payload_bytes;
+    error = L"DirectStorage SDK is not available in this build.";
+    return false;
+#endif
+}
+
+bool D3D12SharedTextureRing::UploadBc6DdsFilesToSlots(
+    const std::vector<DdsFileUpload>& uploads,
+    uint64_t payload_offset,
+    uint64_t payload_bytes,
+    std::wstring& error)
+{
+#if EXR_PLAYER_HAS_DIRECTSTORAGE
+    if (uploads.empty())
+        return true;
+    if (uploads.size() == 1)
+        return UploadBc6DdsFileToSlot(
+            uploads.front().slot_index,
+            uploads.front().frame_index,
+            uploads.front().path,
+            payload_offset,
+            payload_bytes,
+            error);
+    if (output_format_ != OutputFormat::Bc6u)
+    {
+        error = L"Batch DirectStorage DDS upload requested for non-BC6U output.";
+        return false;
+    }
+    if (payload_bytes == 0 || payload_bytes > copy_buffer_size_ || payload_bytes > UINT32_MAX)
+    {
+        error = L"DDS payload size is invalid for the batch DirectStorage BC6U path.";
+        return false;
+    }
+
+    const auto started = std::chrono::high_resolution_clock::now();
+    last_dds_slot_create_ms_ = 0.0;
+    last_dds_setup_ms_ = 0.0;
+    last_dstorage_open_ms_ = 0.0;
+    last_dstorage_submit_ms_ = 0.0;
+    last_dstorage_wait_ms_ = 0.0;
+    last_dds_repack_encode_ms_ = 0.0;
+    last_dds_execute_wait_ms_ = 0.0;
+    last_dds_direct_texture_upload_ = false;
+
+    auto stage_started = std::chrono::high_resolution_clock::now();
+    for (const DdsFileUpload& upload : uploads)
+    {
+        if (upload.slot_index >= slots_.size())
+        {
+            error = L"D3D12 shared texture slot out of range for batch upload.";
+            return false;
+        }
+        if (!EnsureSlotCreated(upload.slot_index, error))
+            return false;
+    }
+    last_dds_slot_create_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - stage_started).count() /
+        static_cast<double>(uploads.size());
+
+    const uint64_t tight_row_pitch = static_cast<uint64_t>(block_width_) * 16ull;
+    const uint64_t tight_payload_bytes = tight_row_pitch * static_cast<uint64_t>(block_height_);
+    const bool direct_texture_request = payload_bytes == copy_buffer_size_;
+    const bool tight_repack_request = payload_bytes == tight_payload_bytes;
+    last_dds_direct_texture_upload_ = direct_texture_request;
+    if (!direct_texture_request && !tight_repack_request)
+    {
+        error = L"DDS payload is neither a tight BC6U payload nor a D3D12 copy footprint.";
+        return false;
+    }
+
+    stage_started = std::chrono::high_resolution_clock::now();
+    if (!EnsureDirectStorage(error))
+        return false;
+    if (tight_repack_request)
+    {
+        if (!EnsureDdsRepackResources(payload_bytes, error))
+            return false;
+        if (!EnsureDdsBatchTightBuffers(uploads.size(), payload_bytes, error))
+            return false;
+    }
+    last_dds_setup_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - stage_started).count();
+
+    std::vector<Microsoft::WRL::ComPtr<IDStorageFile>> files(uploads.size());
+    stage_started = std::chrono::high_resolution_clock::now();
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        HRESULT hr = dstorage_factory_->OpenFile(uploads[i].path.c_str(), IID_PPV_ARGS(files[i].GetAddressOf()));
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"IDStorageFactory::OpenFile(batch)", hr);
+            return false;
+        }
+    }
+    last_dstorage_open_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - stage_started).count() /
+        static_cast<double>(uploads.size());
+
+    const UINT64 signal_value = ++dstorage_fence_value_;
+    stage_started = std::chrono::high_resolution_clock::now();
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        const DdsFileUpload& upload = uploads[i];
+        DSTORAGE_REQUEST request {};
+        request.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+        request.Options.DestinationType = direct_texture_request
+            ? DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION
+            : DSTORAGE_REQUEST_DESTINATION_BUFFER;
+        request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+        request.Source.File.Source = files[i].Get();
+        request.Source.File.Offset = payload_offset;
+        request.Source.File.Size = static_cast<UINT32>(payload_bytes);
+        if (direct_texture_request)
+        {
+            request.Destination.Texture.Resource = slots_[upload.slot_index].texture.Get();
+            request.Destination.Texture.SubresourceIndex = 0;
+            request.Destination.Texture.Region = D3D12_BOX {
+                0,
+                0,
+                0,
+                static_cast<UINT>(width_),
+                static_cast<UINT>(height_),
+                1
+            };
+        }
+        else
+        {
+            request.Destination.Buffer.Resource = dstorage_batch_tight_buffers_[i].Get();
+            request.Destination.Buffer.Offset = 0;
+            request.Destination.Buffer.Size = static_cast<UINT32>(payload_bytes);
+        }
+        request.UncompressedSize = static_cast<UINT32>(payload_bytes);
+        request.CancellationTag = static_cast<UINT64>(std::max(upload.frame_index, 0));
+        request.Name = direct_texture_request ? "DDS BC6U batch texture upload" : "DDS BC6U batch tight upload";
+        dstorage_queue_->EnqueueRequest(&request);
+    }
+    dstorage_queue_->EnqueueStatus(dstorage_status_.Get(), 0);
+    dstorage_queue_->EnqueueSignal(dstorage_fence_.Get(), signal_value);
+    dstorage_queue_->Submit();
+    last_dstorage_submit_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - stage_started).count();
+
+    stage_started = std::chrono::high_resolution_clock::now();
+    if (dstorage_fence_->GetCompletedValue() < signal_value)
+    {
+        HRESULT hr = dstorage_fence_->SetEventOnCompletion(signal_value, dstorage_fence_event_);
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"SetEventOnCompletion(DirectStorage batch)", hr);
+            return false;
+        }
+        WaitForSingleObject(dstorage_fence_event_, INFINITE);
+    }
+    last_dstorage_wait_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - stage_started).count() /
+        static_cast<double>(uploads.size());
+
+    HRESULT hr = dstorage_status_->GetHResult(0);
+    if (FAILED(hr))
+    {
+        error = HresultMessage(L"DirectStorage DDS batch request", hr);
+        return false;
+    }
+
+    if (tight_repack_request)
+    {
+        stage_started = std::chrono::high_resolution_clock::now();
+        hr = allocator_->Reset();
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CommandAllocator Reset(DDS batch repack)", hr);
+            return false;
+        }
+        hr = command_list_->Reset(allocator_.Get(), dds_repack_pipeline_state_.Get());
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CommandList Reset(DDS batch repack)", hr);
+            return false;
+        }
+
+        struct RepackConstants
+        {
+            uint32_t blocks_x = 0;
+            uint32_t src_row_words = 0;
+            uint32_t dst_row_words = 0;
+            uint32_t rows = 0;
+        };
+        const RepackConstants constants {
+            static_cast<uint32_t>(block_width_),
+            static_cast<uint32_t>(tight_row_pitch / 4ull),
+            static_cast<uint32_t>(copy_row_pitch_ / 4u),
+            static_cast<uint32_t>(block_height_)
+        };
+
+        for (size_t i = 0; i < uploads.size(); ++i)
+        {
+            const DdsFileUpload& upload = uploads[i];
+            D3D12_RESOURCE_BARRIER pre[] {
+                Transition(dstorage_batch_tight_buffers_[i].Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                Transition(dstorage_padded_buffer_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            };
+            command_list_->ResourceBarrier(_countof(pre), pre);
+
+            command_list_->SetPipelineState(dds_repack_pipeline_state_.Get());
+            command_list_->SetComputeRootSignature(dds_repack_root_signature_.Get());
+            command_list_->SetComputeRoot32BitConstants(0, 4, &constants, 0);
+            command_list_->SetComputeRootShaderResourceView(1, dstorage_batch_tight_buffers_[i]->GetGPUVirtualAddress());
+            command_list_->SetComputeRootUnorderedAccessView(2, dstorage_padded_buffer_->GetGPUVirtualAddress());
+            command_list_->Dispatch((constants.blocks_x + 255u) / 256u, constants.rows, 1);
+
+            D3D12_RESOURCE_BARRIER after_compute[3] {};
+            after_compute[0] = Transition(dstorage_batch_tight_buffers_[i].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            after_compute[1] = Transition(dstorage_padded_buffer_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            after_compute[2] = Transition(slots_[upload.slot_index].texture.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            command_list_->ResourceBarrier(_countof(after_compute), after_compute);
+
+            D3D12_TEXTURE_COPY_LOCATION src {};
+            src.pResource = dstorage_padded_buffer_.Get();
+            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint.Offset = 0;
+            src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_BC6H_UF16;
+            src.PlacedFootprint.Footprint.Width = static_cast<UINT>(width_);
+            src.PlacedFootprint.Footprint.Height = static_cast<UINT>(height_);
+            src.PlacedFootprint.Footprint.Depth = 1;
+            src.PlacedFootprint.Footprint.RowPitch = copy_row_pitch_;
+
+            D3D12_TEXTURE_COPY_LOCATION dst {};
+            dst.pResource = slots_[upload.slot_index].texture.Get();
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.SubresourceIndex = 0;
+            command_list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+            D3D12_RESOURCE_BARRIER post[] {
+                Transition(slots_[upload.slot_index].texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+                Transition(dstorage_padded_buffer_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)
+            };
+            command_list_->ResourceBarrier(_countof(post), post);
+        }
+
+        last_dds_repack_encode_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - stage_started).count() /
+            static_cast<double>(uploads.size());
+
+        stage_started = std::chrono::high_resolution_clock::now();
+        if (!ExecuteAndWait(error))
+            return false;
+        last_dds_execute_wait_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::high_resolution_clock::now() - stage_started).count() /
+            static_cast<double>(uploads.size());
+    }
+
+    for (const DdsFileUpload& upload : uploads)
+    {
+        Slot& slot = slots_[upload.slot_index];
+        slot.info.frame_index = upload.frame_index;
+        slot.info.ready = true;
+        slot.info.upload_serial = ++upload_count_;
+    }
+    last_reconstruct_ms_ = 0.0;
+    last_cuda_copy_ms_ = 0.0;
+    last_bc6_dispatch_ms_ = 0.0;
+    last_gpu_wait_ms_ = last_dstorage_wait_ms_ + last_dds_execute_wait_ms_;
+    last_upload_ms_ = std::chrono::duration<double, std::milli>(
+        std::chrono::high_resolution_clock::now() - started).count() /
+        static_cast<double>(uploads.size());
+    return true;
+#else
+    (void)uploads;
+    (void)payload_offset;
+    (void)payload_bytes;
+    error = L"DirectStorage SDK is not available in this build.";
+    return false;
+#endif
 }
 
 bool D3D12SharedTextureRing::EncodePreparedCudaToBc6Payload(

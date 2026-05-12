@@ -62,6 +62,7 @@ struct Options
     bool update_title = false;
     UINT sync_interval = 1;
     bool software_pace = true;
+    int submit_lead_ms = 4;
     bool wait_frame_latency = false;
     bool cache_only = false;
     bool fullscreen = false;
@@ -82,6 +83,7 @@ struct Options
     int ram_cache_window = 0;
     int ram_cache_budget_percent = 50;
     bool disk_bc6_cache = false;
+    bool direct_storage_dds = false;
     std::filesystem::path disk_bc6_cache_dir;
     bool dxgi_stats = false;
     DisplayTransform display_transform = DisplayTransform::OcioAces13Srgb;
@@ -135,6 +137,32 @@ std::filesystem::path ExeDirectory()
     }
     path.resize(length);
     return std::filesystem::path(path).parent_path();
+}
+
+void ApplyDirectStorageDdsSizing(Options& options)
+{
+    if (!options.direct_storage_dds)
+        return;
+
+    constexpr int dds_window = dwab_stream_sizing::kDirectStorageDdsActiveWindowFrames;
+    if (options.active_window <= 0 || options.active_window > dds_window)
+        options.active_window = dds_window;
+
+    const int dds_prepare_ahead = std::min<int>(
+        static_cast<int>(dwab_stream::kMaxSlots) - static_cast<int>(dwab_stream_sizing::kRingGuardSlots),
+        options.active_window + dwab_stream_sizing::kDirectStorageDdsPrepareLeadFrames);
+    if (options.prepare_ahead <= 0 || options.prepare_ahead > dds_prepare_ahead)
+        options.prepare_ahead = dds_prepare_ahead;
+
+    if (options.producer_runway < 0 || options.producer_runway > dwab_stream_sizing::kDirectStorageDdsProducerRunwayFrames)
+        options.producer_runway = dwab_stream_sizing::kDirectStorageDdsProducerRunwayFrames;
+
+    // Native DDS is already final BC6U data; RAM/disk BC6 caches just add
+    // bookkeeping and startup wait without helping the DirectStorage path.
+    options.hybrid_cache = false;
+    options.ram_cache_window = 0;
+    options.disk_bc6_cache = false;
+    options.disk_bc6_cache_dir.clear();
 }
 
 std::wstring NormalizeStreamName(const std::wstring& raw)
@@ -386,6 +414,14 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
             options.disk_bc6_cache = false;
             options.disk_bc6_cache_dir.clear();
         }
+        else if (arg == L"--direct-storage-dds" || arg == L"--dstorage-dds")
+        {
+            options.direct_storage_dds = true;
+        }
+        else if (arg == L"--no-direct-storage-dds" || arg == L"--no-dstorage-dds")
+        {
+            options.direct_storage_dds = false;
+        }
         else if (arg == L"--run-frames" && i + 1 < argc)
         {
             options.run_frames = std::max<int>(1, _wtoi(argv[++i]));
@@ -413,6 +449,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--software-pace")
         {
             options.software_pace = true;
+        }
+        else if (arg == L"--submit-lead-ms" && i + 1 < argc)
+        {
+            options.submit_lead_ms = std::clamp(_wtoi(argv[++i]), 0, 12);
         }
         else if (arg == L"--wait-frame-latency")
         {
@@ -450,7 +490,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--disk-bc6-cache [dir]] [--no-title] [--present0] [--software-pace] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N] [--producer-upload-interval N]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--disk-bc6-cache [dir]] [--direct-storage-dds] [--no-title] [--present0] [--software-pace] [--submit-lead-ms N] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N] [--producer-upload-interval N]\n"
                 << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -493,6 +533,8 @@ bool LaunchSidecar(const Options& options, const std::wstring& stream_name, Proc
         if (!options.disk_bc6_cache_dir.empty())
             command += L" " + Quote(options.disk_bc6_cache_dir.wstring());
     }
+    if (options.direct_storage_dds)
+        command += L" --direct-storage-dds";
     if (!options.sidecar_trace_log_path.empty())
         command += L" --trace-log " + Quote(options.sidecar_trace_log_path.wstring());
 
@@ -537,10 +579,32 @@ bool OpenSharedStream(const std::wstring& stream_name, int timeout_ms, SharedVie
                 error = L"MapViewOfFile failed error=" + std::to_wstring(GetLastError());
                 return false;
             }
-            if (shared->magic != dwab_stream::kMagic || shared->version != dwab_stream::kVersion)
+            const bool header_ready =
+                shared->magic == dwab_stream::kMagic &&
+                shared->version == dwab_stream::kVersion &&
+                shared->byte_size == sizeof(dwab_stream::SharedState) &&
+                shared->slot_struct_size == sizeof(dwab_stream::SlotState) &&
+                shared->width > 0 &&
+                shared->height > 0 &&
+                shared->frame_count > 0 &&
+                shared->slot_count > 0;
+            if (!header_ready)
             {
+                const bool looks_uninitialized =
+                    (shared->magic == 0 && shared->version == 0) ||
+                    shared->byte_size == 0 ||
+                    (shared->magic == dwab_stream::kMagic &&
+                     shared->version == dwab_stream::kVersion &&
+                     (shared->width == 0 || shared->height == 0 || shared->frame_count == 0 || shared->slot_count == 0));
                 UnmapViewOfFile(shared);
                 CloseHandle(mapping);
+                if (looks_uninitialized &&
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - started).count() <= timeout_ms)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    continue;
+                }
                 error = L"DWAB stream protocol mismatch.";
                 return false;
             }
@@ -581,6 +645,16 @@ bool ReadStableSnapshot(const dwab_stream::SharedState* shared, dwab_stream::Sha
     }
 }
 
+uint32_t VisibleWidth(const dwab_stream::SharedState& shared)
+{
+    return shared.display_width > 0 ? shared.display_width : shared.width;
+}
+
+uint32_t VisibleHeight(const dwab_stream::SharedState& shared)
+{
+    return shared.display_height > 0 ? shared.display_height : shared.height;
+}
+
 void RequestFrame(dwab_stream::SharedState& shared, int frame)
 {
     if (shared.requested_frame != frame)
@@ -592,13 +666,19 @@ void RequestFrame(dwab_stream::SharedState& shared, int frame)
     }
 }
 
-void PermitProducerUploads(dwab_stream::SharedState& shared, uint32_t count = 1)
+void PermitProducerUploads(dwab_stream::SharedState& shared, uint32_t count = 1, uint32_t max_outstanding = 16)
 {
     if (count == 0)
         return;
+    max_outstanding = std::max<uint32_t>(1, max_outstanding);
     const uint64_t outstanding = shared.upload_permit_serial - shared.upload_consumed_serial;
-    if (outstanding < count)
-        shared.upload_permit_serial += count - static_cast<uint32_t>(outstanding);
+    if (outstanding < max_outstanding)
+    {
+        const uint32_t grant = std::min<uint32_t>(
+            count,
+            max_outstanding - static_cast<uint32_t>(outstanding));
+        shared.upload_permit_serial += grant;
+    }
     MemoryBarrier();
 }
 
@@ -649,6 +729,18 @@ PlayerClock::duration PlaybackFrameDuration(int fps)
 
 void WaitForPlaybackDeadline(PlayerClock::time_point deadline)
 {
+    constexpr DWORD kCreateWaitableTimerHighResolution = 0x00000002;
+    static HANDLE high_precision_timer = []() -> HANDLE {
+        HANDLE timer = CreateWaitableTimerExW(
+            nullptr,
+            nullptr,
+            kCreateWaitableTimerHighResolution,
+            TIMER_MODIFY_STATE | SYNCHRONIZE);
+        if (!timer)
+            timer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        return timer;
+    }();
+
     for (;;)
     {
         const auto now = PlayerClock::now();
@@ -656,9 +748,19 @@ void WaitForPlaybackDeadline(PlayerClock::time_point deadline)
             return;
 
         const auto remaining = deadline - now;
-        if (remaining > std::chrono::milliseconds(2))
+        if (remaining > std::chrono::milliseconds(2) && high_precision_timer)
         {
-            Sleep(1);
+            const auto wait_duration = remaining - std::chrono::milliseconds(1);
+            const auto wait_100ns =
+                std::max<int64_t>(
+                    1,
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(wait_duration).count() / 100);
+            LARGE_INTEGER due_time {};
+            due_time.QuadPart = -wait_100ns;
+            if (SetWaitableTimer(high_precision_timer, &due_time, 0, nullptr, nullptr, FALSE))
+                WaitForSingleObject(high_precision_timer, INFINITE);
+            else
+                Sleep(1);
         }
         else
         {
@@ -800,6 +902,11 @@ bool BuildOcioAces13SrgbPixelShader(std::string& out_shader, std::wstring& error
         out_shader = R"(
 Texture2D<float4> frame_tex : register(t0);
 SamplerState frame_sampler : register(s0);
+cbuffer ViewConstants : register(b0)
+{
+    float2 visible_uv_scale;
+    float2 visible_uv_bias;
+};
 
 )";
         out_shader += generated_ocio;
@@ -807,7 +914,7 @@ SamplerState frame_sampler : register(s0);
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
-    float4 sample = frame_tex.Sample(frame_sampler, uv);
+    float4 sample = frame_tex.Sample(frame_sampler, uv * visible_uv_scale + visible_uv_bias);
     float4 display = OCIOConvert(float4(sample.rgb, 1.0));
     return float4(display.rgb, 1.0);
 }
@@ -945,6 +1052,8 @@ public:
         const wchar_t* texture_name,
         uint32_t width,
         uint32_t height,
+        uint32_t visible_width,
+        uint32_t visible_height,
         UINT sync_interval,
         double& out_present_ms,
         RenderBreakdown* breakdown,
@@ -963,13 +1072,15 @@ public:
         QueryPerformanceCounter(&t1);
         timing.bind_ms = TicksToMs(t1.QuadPart - t0.QuadPart);
 
-        return RenderPreparedTexture(slot_index, texture.Get(), srv, width, height, sync_interval, out_present_ms, timing, error);
+        return RenderPreparedTexture(slot_index, texture.Get(), srv, width, height, visible_width, visible_height, sync_interval, out_present_ms, timing, error);
     }
 
     bool RenderCachedSlot(
         uint32_t slot_index,
         uint32_t width,
         uint32_t height,
+        uint32_t visible_width,
+        uint32_t visible_height,
         UINT sync_interval,
         double& out_present_ms,
         RenderBreakdown* breakdown,
@@ -992,6 +1103,8 @@ public:
             srv,
             width,
             height,
+            visible_width,
+            visible_height,
             sync_interval,
             out_present_ms,
             timing,
@@ -1029,6 +1142,8 @@ private:
         D3D12_GPU_DESCRIPTOR_HANDLE srv,
         uint32_t width,
         uint32_t height,
+        uint32_t visible_width,
+        uint32_t visible_height,
         UINT sync_interval,
         double& out_present_ms,
         RenderBreakdown& timing,
@@ -1057,11 +1172,9 @@ private:
             return false;
         }
 
-        D3D12_RESOURCE_BARRIER barriers[2] {
-            Transition(backbuffers_[backbuffer_index].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET),
-            Transition(texture, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
-        };
-        list_->ResourceBarrier(2, barriers);
+        D3D12_RESOURCE_BARRIER backbuffer_barrier =
+            Transition(backbuffers_[backbuffer_index].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list_->ResourceBarrier(1, &backbuffer_barrier);
 
         const D3D12_CPU_DESCRIPTOR_HANDLE rtv = RtvHandle(backbuffer_index);
         const FLOAT clear[] = { 0.02f, 0.02f, 0.02f, 1.0f };
@@ -1072,8 +1185,10 @@ private:
         GetClientRect(hwnd_, &rc);
         const float client_width = static_cast<float>(std::max<LONG>(1, rc.right - rc.left));
         const float client_height = static_cast<float>(std::max<LONG>(1, rc.bottom - rc.top));
-        const float source_width = static_cast<float>(std::max<uint32_t>(1, width));
-        const float source_height = static_cast<float>(std::max<uint32_t>(1, height));
+        visible_width = visible_width > 0 ? visible_width : width;
+        visible_height = visible_height > 0 ? visible_height : height;
+        const float source_width = static_cast<float>(std::max<uint32_t>(1, visible_width));
+        const float source_height = static_cast<float>(std::max<uint32_t>(1, visible_height));
         const float scale = std::min(client_width / source_width, client_height / source_height);
         const float draw_width = std::max(1.0f, source_width * scale);
         const float draw_height = std::max(1.0f, source_height * scale);
@@ -1091,12 +1206,18 @@ private:
         list_->SetDescriptorHeaps(1, heaps);
         list_->SetGraphicsRootSignature(root_signature_.Get());
         list_->SetGraphicsRootDescriptorTable(0, srv);
+        const float uv_constants[4] {
+            static_cast<float>(std::min<uint32_t>(visible_width, width)) / static_cast<float>(std::max<uint32_t>(1, width)),
+            static_cast<float>(std::min<uint32_t>(visible_height, height)) / static_cast<float>(std::max<uint32_t>(1, height)),
+            0.0f,
+            0.0f
+        };
+        list_->SetGraphicsRoot32BitConstants(1, 4, uv_constants, 0);
         list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list_->DrawInstanced(3, 1, 0, 0);
 
-        std::swap(barriers[0].Transition.StateBefore, barriers[0].Transition.StateAfter);
-        std::swap(barriers[1].Transition.StateBefore, barriers[1].Transition.StateAfter);
-        list_->ResourceBarrier(2, barriers);
+        std::swap(backbuffer_barrier.Transition.StateBefore, backbuffer_barrier.Transition.StateAfter);
+        list_->ResourceBarrier(1, &backbuffer_barrier);
 
         hr = list_->Close();
         if (FAILED(hr))
@@ -1348,11 +1469,17 @@ private:
         range.BaseShaderRegister = 0;
         range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
 
-        D3D12_ROOT_PARAMETER parameter {};
-        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        parameter.DescriptorTable.NumDescriptorRanges = 1;
-        parameter.DescriptorTable.pDescriptorRanges = &range;
+        D3D12_ROOT_PARAMETER parameters[2] {};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        parameters[0].DescriptorTable.NumDescriptorRanges = 1;
+        parameters[0].DescriptorTable.pDescriptorRanges = &range;
+
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        parameters[1].Constants.ShaderRegister = 0;
+        parameters[1].Constants.RegisterSpace = 0;
+        parameters[1].Constants.Num32BitValues = 4;
 
         D3D12_STATIC_SAMPLER_DESC sampler {};
         sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -1362,8 +1489,8 @@ private:
         sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_ROOT_SIGNATURE_DESC root_desc {};
-        root_desc.NumParameters = 1;
-        root_desc.pParameters = &parameter;
+        root_desc.NumParameters = _countof(parameters);
+        root_desc.pParameters = parameters;
         root_desc.NumStaticSamplers = 1;
         root_desc.pStaticSamplers = &sampler;
         root_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
@@ -1404,10 +1531,15 @@ VSOut main(uint id : SV_VertexID)
         constexpr const char* pixel_shader = R"(
 Texture2D<float4> frame_tex : register(t0);
 SamplerState frame_sampler : register(s0);
+cbuffer ViewConstants : register(b0)
+{
+    float2 visible_uv_scale;
+    float2 visible_uv_bias;
+};
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
-    float4 c = frame_tex.Sample(frame_sampler, uv);
+    float4 c = frame_tex.Sample(frame_sampler, uv * visible_uv_scale + visible_uv_bias);
     // Raw viewport path: no color transform before the swapchain. SDR UNORM
     // scanout will still clamp display output, but cached BC6U data is untouched.
     return float4(c.rgb, 1.0);
@@ -1654,6 +1786,7 @@ struct PresentSample
     double prepare_ms = 0.0;
     double upload_ms = 0.0;
     double wait_latency_ms = 0.0;
+    double service_ms = 0.0;
     double lookup_ms = 0.0;
     double render_ms = 0.0;
     double bind_ms = 0.0;
@@ -1741,7 +1874,8 @@ struct PresentStats
         double lookup_ms,
         double render_ms,
         bool held = false,
-        RenderBreakdown breakdown = {})
+        RenderBreakdown breakdown = {},
+        double service_ms = 0.0)
     {
         LARGE_INTEGER now {};
         QueryPerformanceCounter(&now);
@@ -1812,6 +1946,7 @@ struct PresentStats
                 stream ? stream->last_prepare_ms : 0.0,
                 stream ? stream->last_upload_ms : 0.0,
                 wait_latency_ms,
+                service_ms,
                 lookup_ms,
                 render_ms,
                 breakdown.bind_ms,
@@ -1855,15 +1990,69 @@ struct App
     PresentStats present_stats;
     uint32_t protected_slot_cursor = 0;
     double last_wait_latency_ms = 0.0;
+    double last_service_ms = 0.0;
     bool last_presented = true;
     std::vector<CachedPlaybackFrame> cache_only_frames;
     size_t cache_only_index = 0;
     int pending_producer_frame = -1;
     uint64_t producer_upload_tick = 0;
     bool permit_before_present = false;
+    bool play_clock_valid = false;
+    PlayerClock::time_point play_clock_epoch {};
+    uint64_t play_clock_tick = 1;
+    int play_clock_start_frame = 0;
+    size_t cache_only_start_index = 0;
 };
 
 App* g_app = nullptr;
+
+void ResetPlaybackClock(App& app)
+{
+    app.play_clock_valid = false;
+    app.play_clock_tick = 1;
+}
+
+void EnsurePlaybackClock(App& app)
+{
+    if (app.play_clock_valid)
+        return;
+
+    app.play_clock_valid = true;
+    app.play_clock_epoch = PlayerClock::now();
+    app.play_clock_tick = 1;
+    app.play_clock_start_frame = app.current_frame;
+    app.cache_only_start_index = app.cache_only_index;
+}
+
+PlayerClock::time_point PlaybackTickDeadline(const App& app, PlayerClock::duration frame_duration)
+{
+    return app.play_clock_epoch + (frame_duration * static_cast<int64_t>(app.play_clock_tick));
+}
+
+int PlaybackClockFrame(const App& app, int total)
+{
+    return WrapFrame(app.play_clock_start_frame + static_cast<int>(app.play_clock_tick), total);
+}
+
+size_t PlaybackClockCacheIndex(const App& app)
+{
+    if (app.cache_only_frames.empty())
+        return 0;
+    return (app.cache_only_start_index + static_cast<size_t>(app.play_clock_tick)) % app.cache_only_frames.size();
+}
+
+void AdvancePlaybackClock(App& app)
+{
+    ++app.play_clock_tick;
+}
+
+void DeferPlaybackClock(App& app, PlayerClock::duration frame_duration)
+{
+    // Keep the desired frame fixed, but move the next deadline forward. This
+    // lets a missing frame recover without the producer chasing an ever-
+    // advancing timeline or the render loop spinning on a past deadline.
+    app.play_clock_epoch += frame_duration;
+}
 
 void PermitPendingProducerUploadBeforePresent(void* context)
 {
@@ -1920,6 +2109,22 @@ int CachedReadySlot(int frame)
     if (!slot.ready || slot.frame_index != frame || slot.upload_serial != g_app->frame_to_serial[static_cast<size_t>(frame)] || !slot.shared_texture_name[0])
         return -1;
     return slot_index;
+}
+
+int CountCachedReadyRunway(int start_frame, int max_count)
+{
+    if (!g_app || max_count <= 0)
+        return 0;
+
+    const int total = std::max<int>(1, static_cast<int>(g_app->frame_to_slot.size()));
+    int count = 0;
+    for (; count < max_count; ++count)
+    {
+        const int frame = WrapFrame(start_frame + count, total);
+        if (CachedReadySlot(frame) < 0)
+            break;
+    }
+    return count;
 }
 
 bool ReadLiveReadySlot(int slot_index, int frame, dwab_stream::SlotState& out_slot)
@@ -2035,6 +2240,56 @@ bool RefreshSnapshotAndCache(int timeout_ms)
     return true;
 }
 
+void ServiceProducerAfterPresent(bool frame_was_ready, int producer_frame)
+{
+    if (!g_app || !g_app->stream.shared || g_app->options.cache_only)
+        return;
+
+    auto& shared = *g_app->stream.shared;
+    const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
+    producer_frame = WrapFrame(producer_frame, total);
+    RequestFrame(shared, producer_frame);
+    const bool direct_storage_dds_mode =
+        g_app->options.direct_storage_dds &&
+        g_app->snapshot.texture_format == static_cast<uint32_t>(dwab_stream::TextureFormat::Bc6u);
+
+    if (direct_storage_dds_mode)
+    {
+        RefreshSnapshotAndCache(0);
+        const int active_window = std::max<int>(
+            1,
+            std::min<int>(total, std::max<int>(1, static_cast<int>(g_app->snapshot.active_window))));
+        const int ready_runway = CountCachedReadyRunway(producer_frame, active_window);
+        const int high_watermark = std::max<int>(
+            1,
+            active_window - 16);
+        const int low_watermark = std::clamp<int>(
+            std::max<int>(g_app->options.producer_runway, active_window - 96),
+            1,
+            high_watermark);
+        SetProducerPaused(shared, false);
+        ++g_app->producer_upload_tick;
+        if ((g_app->producer_upload_tick % static_cast<uint64_t>(std::max(1, g_app->options.producer_upload_interval))) == 0)
+        {
+            const uint32_t grant = ready_runway < low_watermark ? 24u : 8u;
+            PermitProducerUploads(shared, grant, 128);
+        }
+        return;
+    }
+
+    // Keep the producer off the present path. We only hand out upload permits
+    // after the frame has already been queued for present, and only one at a
+    // time, so DirectStorage/copy work cannot bunch up in front of vsync.
+    SetProducerPaused(shared, false);
+    ++g_app->producer_upload_tick;
+    if ((g_app->producer_upload_tick % static_cast<uint64_t>(std::max(1, g_app->options.producer_upload_interval))) == 0)
+        PermitProducerUploads(shared, frame_was_ready ? 1 : 2, 24);
+
+    // Refresh the control-plane cache after present. The render loop consumes
+    // this map without blocking or scanning live shared memory.
+    RefreshSnapshotAndCache(0);
+}
+
 int PrebindSharedTextureSlots()
 {
     if (!g_app || !g_app->stream.shared)
@@ -2073,14 +2328,14 @@ void ProtectSlotForPlayback(int slot)
     MemoryBarrier();
 }
 
-bool RenderCachedFrameSlot(int frame, int slot, bool held = false)
+bool RenderCachedFrameSlot(int frame, int slot, bool held = false, double lookup_ms = 0.0)
 {
     if (!g_app || !g_app->stream.shared)
         return false;
     if (slot < 0)
     {
         ++g_app->misses;
-        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, 0.0, 0.0, held);
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, 0.0, held, {}, g_app->last_service_ms);
         return false;
     }
 
@@ -2097,6 +2352,8 @@ bool RenderCachedFrameSlot(int frame, int slot, bool held = false)
         render_slot,
         g_app->snapshot.width,
         g_app->snapshot.height,
+        VisibleWidth(g_app->snapshot),
+        VisibleHeight(g_app->snapshot),
         g_app->options.sync_interval,
         present_ms,
         &breakdown,
@@ -2107,7 +2364,7 @@ bool RenderCachedFrameSlot(int frame, int slot, bool held = false)
     if (!render_ok)
     {
         ++g_app->misses;
-        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, 0.0, render_ms, held, breakdown);
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held, breakdown, g_app->last_service_ms);
         std::wcerr << L"cached render failed frame=" << frame << L" slot=" << slot << L": " << error << L"\n";
         return false;
     }
@@ -2118,7 +2375,7 @@ bool RenderCachedFrameSlot(int frame, int slot, bool held = false)
         g_app->stream.shared->slot_present_fence_values[render_slot] = breakdown.signal_value;
         MemoryBarrier();
     }
-    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, 0.0, render_ms, held, breakdown);
+    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held, breakdown, g_app->last_service_ms);
     return true;
 }
 
@@ -2154,7 +2411,7 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
         LARGE_INTEGER miss_time {};
         QueryPerformanceCounter(&miss_time);
         const double lookup_ms = g_app->present_stats.TicksToMs(miss_time.QuadPart - lookup_started.QuadPart);
-        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, 0.0);
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, 0.0, false, {}, g_app->last_service_ms);
         return false;
     }
 
@@ -2171,6 +2428,8 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
             render_slot,
             g_app->snapshot.width,
             g_app->snapshot.height,
+            VisibleWidth(g_app->snapshot),
+            VisibleHeight(g_app->snapshot),
             g_app->options.sync_interval,
             present_ms,
             &breakdown,
@@ -2183,6 +2442,8 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
             slot_state.shared_texture_name,
             g_app->snapshot.width,
             g_app->snapshot.height,
+            VisibleWidth(g_app->snapshot),
+            VisibleHeight(g_app->snapshot),
             g_app->options.sync_interval,
             present_ms,
             &breakdown,
@@ -2194,7 +2455,7 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
         QueryPerformanceCounter(&render_finished);
         const double lookup_ms = g_app->present_stats.TicksToMs(render_started.QuadPart - lookup_started.QuadPart);
         const double render_ms = g_app->present_stats.TicksToMs(render_finished.QuadPart - render_started.QuadPart);
-        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms);
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, false, {}, g_app->last_service_ms);
         std::wcerr << L"render failed frame=" << frame << L": " << error << L"\n";
         return false;
     }
@@ -2208,7 +2469,7 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
         g_app->stream.shared->slot_present_fence_values[static_cast<uint32_t>(slot)] = breakdown.signal_value;
         MemoryBarrier();
     }
-    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held, breakdown);
+    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held, breakdown, g_app->last_service_ms);
     return true;
 }
 
@@ -2271,6 +2532,8 @@ bool RenderCacheOnlyFrame(size_t cache_index, bool held = false)
         static_cast<uint32_t>(cached.slot),
         g_app->snapshot.width,
         g_app->snapshot.height,
+        VisibleWidth(g_app->snapshot),
+        VisibleHeight(g_app->snapshot),
         g_app->options.sync_interval,
         present_ms,
         &breakdown,
@@ -2338,7 +2601,7 @@ void WritePresentLog()
     std::ofstream log(g_app->options.present_log_path, std::ios::binary);
     if (!log)
         return;
-    log << "sample,frame,presentMs,frameMs,visualDrop,hardDrop,displayDrop,miss,held,resident,ramCached,ramLead,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,lookupMs,renderMs,bindMs,waitBackbufferMs,encodeMs,executeMs,signalMs,mediaValid,mediaPresentCount,mediaPresentRefreshCount,mediaSyncRefreshCount,mediaRefreshDelta\n";
+    log << "sample,frame,presentMs,frameMs,visualDrop,hardDrop,displayDrop,miss,held,resident,ramCached,ramLead,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,serviceMs,lookupMs,renderMs,bindMs,waitBackbufferMs,encodeMs,executeMs,signalMs,mediaValid,mediaPresentCount,mediaPresentRefreshCount,mediaSyncRefreshCount,mediaRefreshDelta\n";
     for (size_t i = 0; i < g_app->present_stats.samples.size(); ++i)
     {
         const auto& sample = g_app->present_stats.samples[i];
@@ -2359,6 +2622,7 @@ void WritePresentLog()
             << sample.prepare_ms << ','
             << sample.upload_ms << ','
             << sample.wait_latency_ms << ','
+            << sample.service_ms << ','
             << sample.lookup_ms << ','
             << sample.render_ms << ','
             << sample.bind_ms << ','
@@ -2408,6 +2672,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         if (wparam == VK_SPACE)
         {
             g_app->playing = !g_app->playing;
+            ResetPlaybackClock(*g_app);
             return 0;
         }
         if (wparam == VK_RIGHT)
@@ -2416,10 +2681,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             {
                 g_app->cache_only_index = (g_app->cache_only_index + 1) % g_app->cache_only_frames.size();
                 RenderCacheOnlyFrame(g_app->cache_only_index);
+                ResetPlaybackClock(*g_app);
                 return 0;
             }
             const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
             RenderFrame(WrapFrame(g_app->current_frame + 1, total));
+            ResetPlaybackClock(*g_app);
             return 0;
         }
         if (wparam == VK_LEFT)
@@ -2428,10 +2695,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             {
                 g_app->cache_only_index = (g_app->cache_only_index + g_app->cache_only_frames.size() - 1) % g_app->cache_only_frames.size();
                 RenderCacheOnlyFrame(g_app->cache_only_index);
+                ResetPlaybackClock(*g_app);
                 return 0;
             }
             const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
             RenderFrame(WrapFrame(g_app->current_frame - 1, total));
+            ResetPlaybackClock(*g_app);
             return 0;
         }
         return 0;
@@ -2471,6 +2740,7 @@ int wmain(int argc, wchar_t** argv)
     g_app = &app;
     if (!ParseOptions(argc, argv, app.options))
         return 1;
+    ApplyDirectStorageDdsSizing(app.options);
     app.present_stats.Initialize(!app.options.present_log_path.empty());
     std::wstring error;
     const std::wstring stream_name = app.options.launch_sidecar
@@ -2494,13 +2764,24 @@ int wmain(int argc, wchar_t** argv)
 
     RequestFrame(*app.stream.shared, 0);
     RefreshSnapshotAndCache(1000);
-    const int warmup_target = AdaptiveWarmupTarget(app.snapshot, app.options.fps);
+    const bool direct_storage_dds_mode =
+        app.options.direct_storage_dds &&
+        app.snapshot.texture_format == static_cast<uint32_t>(dwab_stream::TextureFormat::Bc6u);
+    const int warmup_target = direct_storage_dds_mode
+        ? std::min<int>({
+            std::max<int>(1, static_cast<int>(app.snapshot.frame_count)),
+            std::max<int>(1, static_cast<int>(app.snapshot.active_window)),
+            dwab_stream_sizing::kDirectStorageDdsWarmupFrames })
+        : AdaptiveWarmupTarget(app.snapshot, app.options.fps);
     if (app.options.producer_runway < 0)
         app.options.producer_runway = AutoProducerRunway(app.snapshot, app.options.fps);
     const int base_warmup_timeout_ms = app.options.warmup_ms < 0
-        ? AutoWarmupTimeoutMs(app.snapshot, warmup_target, app.options.fps)
+        ? (direct_storage_dds_mode
+            ? dwab_stream_sizing::kDirectStorageDdsWarmupTimeoutMs
+            : AutoWarmupTimeoutMs(app.snapshot, warmup_target, app.options.fps))
         : app.options.warmup_ms;
     const bool wants_ram_warmup =
+        !direct_storage_dds_mode &&
         app.options.hybrid_cache &&
         app.snapshot.texture_format == static_cast<uint32_t>(dwab_stream::TextureFormat::Bc6u) &&
         static_cast<int>(app.snapshot.frame_count) > warmup_target;
@@ -2516,6 +2797,7 @@ int wmain(int argc, wchar_t** argv)
                << L" activeWindow=" << app.snapshot.active_window
                << L" producerRunway=" << app.options.producer_runway
                << L" producerUploadInterval=" << app.options.producer_upload_interval
+               << L" submitLeadMs=" << app.options.submit_lead_ms
                << L" warmupTimeoutMs=" << warmup_timeout_ms
                << L" vramBudgetPercent=" << app.options.vram_budget_percent
                << L" hybridCache=" << (app.options.hybrid_cache ? L"true" : L"false")
@@ -2589,7 +2871,7 @@ int wmain(int argc, wchar_t** argv)
         return 5;
     }
     app.renderer.SetCollectDxgiStats(app.options.dxgi_stats);
-    app.renderer.SetBeforePresentCallback(PermitPendingProducerUploadBeforePresent, &app);
+    app.renderer.SetBeforePresentCallback(nullptr, nullptr);
     const std::wstring present_fence_name = MakePresentFenceName();
     if (!app.renderer.SharePresentFence(present_fence_name, error))
     {
@@ -2669,7 +2951,7 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
-    if (!app.options.cache_only && app.stream.shared && app.options.producer_runway > 0)
+    if (!direct_storage_dds_mode && !app.options.cache_only && app.stream.shared && app.options.producer_runway > 0)
     {
         const int ready_runway = CountContiguousReady(app.snapshot, app.current_frame, app.options.producer_runway + 1);
         SetProducerPaused(*app.stream.shared, ready_runway > app.options.producer_runway);
@@ -2679,7 +2961,6 @@ int wmain(int argc, wchar_t** argv)
     next_title = std::chrono::steady_clock::now();
     auto next_snapshot = std::chrono::steady_clock::now();
     const auto frame_duration = PlaybackFrameDuration(app.options.fps);
-    auto next_present_time = PlayerClock::now() + frame_duration;
 
     while (!app.quit)
     {
@@ -2698,11 +2979,21 @@ int wmain(int argc, wchar_t** argv)
 
         if (app.playing)
         {
+            EnsurePlaybackClock(app);
+            const auto next_present_time = PlaybackTickDeadline(app, frame_duration);
+
             if (app.options.cache_only && !app.cache_only_frames.empty())
             {
                 if (app.options.software_pace)
                 {
-                    WaitForPlaybackDeadline(next_present_time);
+                    LARGE_INTEGER wait_started {};
+                    LARGE_INTEGER wait_finished {};
+                    QueryPerformanceCounter(&wait_started);
+                    const auto submit_deadline =
+                        next_present_time - std::chrono::milliseconds(app.options.submit_lead_ms);
+                    WaitForPlaybackDeadline(submit_deadline);
+                    QueryPerformanceCounter(&wait_finished);
+                    app.last_wait_latency_ms = app.present_stats.TicksToMs(wait_finished.QuadPart - wait_started.QuadPart);
                 }
                 else if (app.options.wait_frame_latency && app.last_presented)
                 {
@@ -2718,32 +3009,30 @@ int wmain(int argc, wchar_t** argv)
                     app.last_wait_latency_ms = 0.0;
                 }
 
-                app.cache_only_index = (app.cache_only_index + 1) % app.cache_only_frames.size();
+                app.cache_only_index = PlaybackClockCacheIndex(app);
                 app.last_presented = RenderCacheOnlyFrame(app.cache_only_index);
                 if (!app.last_presented)
                 {
                     ++app.underruns;
                     Sleep(0);
                 }
-                if (app.options.software_pace)
-                {
-                    next_present_time += frame_duration;
-                    const auto after_present = PlayerClock::now();
-                    if (after_present > next_present_time + std::chrono::milliseconds(100))
-                        next_present_time = after_present + frame_duration;
-                }
+                AdvancePlaybackClock(app);
             }
             else
             {
                 const int total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
-                const int next_frame = WrapFrame(app.current_frame + 1, total);
-                RequestFrame(*app.stream.shared, next_frame);
-                SetProducerPaused(*app.stream.shared, false);
-                PermitProducerUploads(*app.stream.shared, 4);
+                const int next_frame = PlaybackClockFrame(app, total);
 
                 if (app.options.software_pace)
                 {
-                    WaitForPlaybackDeadline(next_present_time);
+                    LARGE_INTEGER wait_started {};
+                    LARGE_INTEGER wait_finished {};
+                    QueryPerformanceCounter(&wait_started);
+                    const auto submit_deadline =
+                        next_present_time - std::chrono::milliseconds(app.options.submit_lead_ms);
+                    WaitForPlaybackDeadline(submit_deadline);
+                    QueryPerformanceCounter(&wait_finished);
+                    app.last_wait_latency_ms = app.present_stats.TicksToMs(wait_finished.QuadPart - wait_started.QuadPart);
                 }
                 else if (app.options.wait_frame_latency && app.last_presented)
                 {
@@ -2759,18 +3048,23 @@ int wmain(int argc, wchar_t** argv)
                     app.last_wait_latency_ms = 0.0;
                 }
 
+                LARGE_INTEGER lookup_started {};
+                LARGE_INTEGER lookup_finished {};
+                QueryPerformanceCounter(&lookup_started);
                 int next_slot = CachedReadySlot(next_frame);
                 bool next_ready = next_slot >= 0;
                 if (!next_ready)
                 {
-                    dwab_stream::SlotState live_slot {};
-                    next_slot = FindLiveReadySlotAndCache(next_frame, live_slot, 1);
+                    RefreshSnapshotAndCache(0);
+                    next_slot = CachedReadySlot(next_frame);
                     next_ready = next_slot >= 0;
                 }
+                QueryPerformanceCounter(&lookup_finished);
+                const double lookup_ms = app.present_stats.TicksToMs(lookup_finished.QuadPart - lookup_started.QuadPart);
                 const int frame_to_render = next_ready ? next_frame : app.current_frame;
                 const int render_slot = next_ready ? next_slot : CachedReadySlot(app.current_frame);
                 app.pending_producer_frame = -1;
-                app.last_presented = RenderCachedFrameSlot(frame_to_render, render_slot, !next_ready);
+                app.last_presented = RenderCachedFrameSlot(frame_to_render, render_slot, !next_ready, lookup_ms);
                 if (!next_ready)
                     ++app.underruns;
                 if (!app.last_presented)
@@ -2779,18 +3073,21 @@ int wmain(int argc, wchar_t** argv)
                     app.pending_producer_frame = -1;
                     Sleep(0);
                 }
-                if (app.options.software_pace)
-                {
-                    next_present_time += frame_duration;
-                    const auto after_present = PlayerClock::now();
-                    if (after_present > next_present_time + std::chrono::milliseconds(100))
-                        next_present_time = after_present + frame_duration;
-                }
+                LARGE_INTEGER service_started {};
+                LARGE_INTEGER service_finished {};
+                QueryPerformanceCounter(&service_started);
+                ServiceProducerAfterPresent(next_ready && app.last_presented, next_frame);
+                QueryPerformanceCounter(&service_finished);
+                app.last_service_ms = app.present_stats.TicksToMs(service_finished.QuadPart - service_started.QuadPart);
+                if (next_ready && app.last_presented)
+                    AdvancePlaybackClock(app);
+                else
+                    DeferPlaybackClock(app, frame_duration);
             }
         }
         else
         {
-            next_present_time = PlayerClock::now() + frame_duration;
+            ResetPlaybackClock(app);
             Sleep(0);
         }
 

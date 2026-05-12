@@ -14,6 +14,11 @@ constexpr int kDefaultPlaybackFps = 60;
 constexpr int kMinimumRunwayFrames = 120;
 constexpr int kBaselineRunwayFrames = 780;
 constexpr int kPrepareLeadFrames = 128;
+constexpr int kDirectStorageDdsActiveWindowFrames = 768;
+constexpr int kDirectStorageDdsWarmupFrames = 512;
+constexpr int kDirectStorageDdsPrepareLeadFrames = 96;
+constexpr int kDirectStorageDdsProducerRunwayFrames = 384;
+constexpr int kDirectStorageDdsWarmupTimeoutMs = 12000;
 
 // This is the known-good sequence that led us to the ~780-frame runway:
 // 7600 frames at 4156x2592 BC6U, with the slow tail near 18.5ms/frame.

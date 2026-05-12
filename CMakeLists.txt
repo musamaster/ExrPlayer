@@ -9,6 +9,7 @@ option(EXR_PLAYER_ENABLE_CUDA "Enable CUDA DWAB decode/upload path" ON)
 option(EXR_PLAYER_ENABLE_UE_OCIO "Use Unreal Engine's bundled OpenColorIO SDK for native viewer display transforms" ON)
 set(EXR_PLAYER_DEPS_ROOT "${CMAKE_SOURCE_DIR}" CACHE PATH "Repository/dependency root containing vcpkg_installed")
 set(EXR_PLAYER_UE_ENGINE_ROOT "C:/Program Files/Epic Games/UE_5.7/Engine" CACHE PATH "Unreal Engine root used for bundled OpenColorIO SDK")
+set(EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR "${CMAKE_SOURCE_DIR}/native_player/third_party/DirectStorage/package/native" CACHE PATH "DirectStorage native SDK folder")
 
 if(EXR_PLAYER_ENABLE_CUDA)
   include(CheckLanguage)
@@ -34,6 +35,13 @@ if(EXR_PLAYER_ENABLE_UE_OCIO
    AND EXISTS "${EXR_PLAYER_UE_IMATH_LIB}"
    AND EXISTS "${EXR_PLAYER_UE_ZLIB_LIB}")
   set(EXR_PLAYER_HAS_UE_OCIO ON)
+endif()
+
+if(EXISTS "${EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR}/include/dstorage.h"
+   AND EXISTS "${EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR}/lib/x64/dstorage.lib"
+   AND EXISTS "${EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR}/bin/x64/dstorage.dll"
+   AND EXISTS "${EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR}/bin/x64/dstoragecore.dll")
+  set(EXR_PLAYER_HAS_DIRECTSTORAGE ON)
 endif()
 
 set(EXR_PLAYER_COMMON_DEFINES
@@ -84,6 +92,20 @@ function(configure_exr_player_target target_name)
       native_player/src/cuda_stub.cpp
       native_player/src/cuda_dwab_decoder_stub.cpp
     )
+  endif()
+
+  if(EXR_PLAYER_HAS_DIRECTSTORAGE)
+    target_compile_definitions(${target_name} PRIVATE EXR_PLAYER_HAS_DIRECTSTORAGE=1)
+    target_include_directories(${target_name} PRIVATE "${EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR}/include")
+    target_link_libraries(${target_name} PRIVATE "${EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR}/lib/x64/dstorage.lib")
+    add_custom_command(TARGET ${target_name} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR}/bin/x64/dstorage.dll"
+        "${EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR}/bin/x64/dstoragecore.dll"
+        "$<TARGET_FILE_DIR:${target_name}>"
+    )
+  else()
+    target_compile_definitions(${target_name} PRIVATE EXR_PLAYER_HAS_DIRECTSTORAGE=0)
   endif()
 
   add_custom_command(TARGET ${target_name} POST_BUILD
@@ -143,6 +165,18 @@ add_custom_command(TARGET bc6_copy_bench POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_SOURCE_DIR}/native_player/third_party/GPURealTimeBC6H/bin/compress.hlsl"
     "$<TARGET_FILE_DIR:bc6_copy_bench>/compress.hlsl"
+)
+
+add_executable(dds_copy_bench
+  native_player/src/dds_copy_bench.cpp
+  native_player/src/d3d12_shared_ring.cpp
+  native_player/src/sequence_probe.cpp
+)
+configure_exr_player_target(dds_copy_bench)
+add_custom_command(TARGET dds_copy_bench POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    "${CMAKE_SOURCE_DIR}/native_player/third_party/GPURealTimeBC6H/bin/compress.hlsl"
+    "$<TARGET_FILE_DIR:dds_copy_bench>/compress.hlsl"
 )
 
 add_executable(dwab_prepare_bench

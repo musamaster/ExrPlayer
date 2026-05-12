@@ -5,7 +5,7 @@
 namespace dwab_stream
 {
 constexpr uint32_t kMagic = 0x42574144; // DWAB
-constexpr uint32_t kVersion = 6;
+constexpr uint32_t kVersion = 7;
 constexpr uint32_t kMaxSlots = 2048;
 constexpr uint32_t kProtectedSlots = 256;
 constexpr uint32_t kMaxPathChars = 520;
@@ -47,6 +47,8 @@ struct SharedState
 
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t display_width = 0;
+    uint32_t display_height = 0;
     uint32_t frame_count = 0;
     uint32_t slot_count = 0;
 

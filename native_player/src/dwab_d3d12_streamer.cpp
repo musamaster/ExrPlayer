@@ -37,6 +37,7 @@ constexpr int kRingSlots = static_cast<int>(dwab_stream::kMaxSlots);
 constexpr int kDefaultPrepareSlots = 128;
 constexpr int kDefaultPrepareWorkers = 4;
 constexpr int kPlaybackPrepareLead = 96;
+constexpr int kDirectStorageDdsUploadBatch = 2;
 constexpr uint64_t kDefaultResidentBudgetPercent = 90;
 constexpr uint64_t kDefaultRamCacheBudgetPercent = 50;
 constexpr uint64_t kScratchReserveBytes = 768ull * dwab_stream_sizing::kMiB;
@@ -94,6 +95,7 @@ struct State
     bool hybrid_cache_enabled = true;
     bool final_bc6_cache_enabled = false;
     bool disk_bc6_cache_enabled = false;
+    bool direct_storage_dds_enabled = false;
     std::filesystem::path disk_bc6_cache_dir;
     std::atomic<int> disk_cache_hits { 0 };
     std::atomic<int> disk_cache_writes { 0 };
@@ -242,6 +244,14 @@ int PrefillWindowSize()
     const int total = static_cast<int>(g.states.size());
     if (total <= 0)
         return 0;
+    if (g.direct_storage_dds_enabled && g.probe.is_dds_bc6u)
+    {
+        return std::min<int>(
+            total,
+            std::min<int>(
+                ActiveWindowSize(),
+                dwab_stream_sizing::kDirectStorageDdsWarmupFrames));
+    }
     return ActiveWindowSize();
 }
 
@@ -607,6 +617,65 @@ void SaveDiskBc6Payload(int frame_index, const std::vector<uint8_t>& payload)
         ++g.disk_cache_writes;
 }
 
+uint32_t AlignUploadPitch256(uint32_t value)
+{
+    return (value + 255u) & ~255u;
+}
+
+std::shared_ptr<std::vector<uint8_t>> LoadDdsBc6Payload(int frame_index)
+{
+    if (!g.probe.is_dds_bc6u ||
+        g.output_format != D3D12SharedTextureRing::OutputFormat::Bc6u ||
+        frame_index < 0 ||
+        frame_index >= static_cast<int>(g.probe.files.size()))
+    {
+        return {};
+    }
+
+    const int width = g.probe.first_frame.width;
+    const int height = g.probe.first_frame.height;
+    const uint32_t blocks_wide = static_cast<uint32_t>((std::max(width, 1) + 3) / 4);
+    const uint32_t blocks_high = static_cast<uint32_t>((std::max(height, 1) + 3) / 4);
+    const uint32_t dds_row_pitch = blocks_wide * 16u;
+    const uint32_t upload_row_pitch = AlignUploadPitch256(dds_row_pitch);
+    const uint64_t tight_bytes = static_cast<uint64_t>(dds_row_pitch) * blocks_high;
+    const uint64_t upload_bytes = static_cast<uint64_t>(upload_row_pitch) * blocks_high;
+    const uint64_t expected_upload_bytes = g.ring.Bc6PayloadBytes();
+    if (expected_upload_bytes == 0 || upload_bytes != expected_upload_bytes)
+    {
+        return {};
+    }
+
+    const auto& path = g.probe.files[static_cast<size_t>(frame_index)];
+    std::ifstream input(path, std::ios::binary);
+    if (!input)
+        return {};
+
+    const uint64_t payload_offset = g.probe.first_frame.payload_offset;
+    input.seekg(static_cast<std::streamoff>(payload_offset), std::ios::beg);
+    if (!input)
+        return {};
+
+    auto payload = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(upload_bytes), 0);
+    if (dds_row_pitch == upload_row_pitch)
+    {
+        input.read(reinterpret_cast<char*>(payload->data()), static_cast<std::streamsize>(tight_bytes));
+        if (!input)
+            return {};
+    }
+    else
+    {
+        for (uint32_t row = 0; row < blocks_high; ++row)
+        {
+            uint8_t* dst = payload->data() + static_cast<size_t>(row) * upload_row_pitch;
+            input.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(dds_row_pitch));
+            if (!input)
+                return {};
+        }
+    }
+    return payload;
+}
+
 int ForwardDistance(int from_frame, int to_frame)
 {
     const int total = static_cast<int>(g.states.size());
@@ -764,6 +833,10 @@ bool InitShared(const std::wstring& name, const std::filesystem::path& folder, s
     *g.shared = dwab_stream::SharedState {};
     g.shared->width = static_cast<uint32_t>(g.probe.first_frame.width);
     g.shared->height = static_cast<uint32_t>(g.probe.first_frame.height);
+    g.shared->display_width = static_cast<uint32_t>(
+        g.probe.first_frame.display_width > 0 ? g.probe.first_frame.display_width : g.probe.first_frame.width);
+    g.shared->display_height = static_cast<uint32_t>(
+        g.probe.first_frame.display_height > 0 ? g.probe.first_frame.display_height : g.probe.first_frame.height);
     g.shared->frame_count = static_cast<uint32_t>(g.probe.files.size());
     g.shared->slot_count = static_cast<uint32_t>(std::min<size_t>(g.ring.SlotCount(), dwab_stream::kMaxSlots));
     g.shared->active_window = static_cast<int32_t>(std::max<int>(1, g.active_window_slots));
@@ -931,7 +1004,16 @@ void TraceUploadRow(
         << g.prepares.load() << ','
         << resident_count << ','
         << ActiveWindowSize() << ','
-        << RequestedFrame()
+        << RequestedFrame() << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0.0 << ','
+        << 0
         << '\n';
 }
 
@@ -970,7 +1052,16 @@ void TraceRamUploadRow(
         << g.prepares.load() << ','
         << resident_count << ','
         << ActiveWindowSize() << ','
-        << RequestedFrame()
+        << RequestedFrame() << ','
+        << static_cast<double>(payload_bytes) << ','
+        << g.ring.LastDdsSlotCreateMs() << ','
+        << g.ring.LastDdsSetupMs() << ','
+        << g.ring.LastDStorageOpenMs() << ','
+        << g.ring.LastDStorageSubmitMs() << ','
+        << g.ring.LastDStorageWaitMs() << ','
+        << g.ring.LastDdsRepackEncodeMs() << ','
+        << g.ring.LastDdsExecuteWaitMs() << ','
+        << (g.ring.LastDdsDirectTextureUpload() ? 1 : 0)
         << '\n';
 }
 
@@ -1045,6 +1136,49 @@ void PrepareWorker()
                 std::this_thread::sleep_for(producer_paused ? std::chrono::milliseconds(25) : std::chrono::milliseconds(1));
                 continue;
             }
+        }
+
+        if (g.probe.is_dds_bc6u)
+        {
+            if (g.direct_storage_dds_enabled)
+            {
+                {
+                    std::scoped_lock lock(g.mutex);
+                    if (g.states[static_cast<size_t>(frame_index)] == Preparing)
+                    {
+                        g.states[static_cast<size_t>(frame_index)] = Prepared;
+                        g.prepared_ready_time[static_cast<size_t>(frame_index)] = Clock::now();
+                    }
+                    g.free_slots.push_back(slot_id);
+                }
+                g.cv.notify_all();
+                g.free_cv.notify_one();
+                continue;
+            }
+
+            auto dds_payload = LoadDdsBc6Payload(frame_index);
+            bool accepted = false;
+            {
+                std::scoped_lock lock(g.mutex);
+                if (g.states[static_cast<size_t>(frame_index)] == Preparing)
+                {
+                    if (dds_payload)
+                    {
+                        accepted = StoreFinalBc6PayloadLocked(frame_index, dds_payload, true);
+                        g.prepared_ready_time[static_cast<size_t>(frame_index)] = Clock::now();
+                    }
+                    if (!accepted)
+                    {
+                        g.states[static_cast<size_t>(frame_index)] = Missing;
+                        std::wcerr << L"DDS BC6U load failed " << frame_index << L"\n";
+                    }
+                }
+                g.free_slots.push_back(slot_id);
+            }
+            g.cv.notify_all();
+            g.free_cv.notify_one();
+            (void)accepted;
+            continue;
         }
 
         if (auto disk_payload = LoadDiskBc6Payload(frame_index))
@@ -1283,14 +1417,150 @@ void UploadWorker()
         const auto upload_started = Clock::now();
         const double queue_wait_ms = prepared_at.time_since_epoch().count() != 0 ? MsBetween(prepared_at, upload_started) : 0.0;
         std::vector<uint8_t> new_bc6_payload;
-        const bool ok = source_state == RamCached
-            ? (cached_bc6_payload && g.ring.UploadBc6PayloadToSlot(ring_slot, frame_index, *cached_bc6_payload, error))
-            : (frame && g.ring.UploadPreparedCudaToSlot(
+        const bool direct_storage_dds =
+            g.direct_storage_dds_enabled &&
+            g.probe.is_dds_bc6u &&
+            source_state == Prepared;
+        if (direct_storage_dds)
+        {
+            struct BatchJob
+            {
+                int frame = -1;
+                int slot = -1;
+                Clock::time_point prepared_at {};
+            };
+
+            std::vector<BatchJob> batch;
+            batch.push_back(BatchJob { frame_index, ring_slot_id, prepared_at });
+            {
+                std::unique_lock lock(g.mutex);
+                while (static_cast<int>(batch.size()) < kDirectStorageDdsUploadBatch)
+                {
+                    uint8_t extra_state = Prepared;
+                    const int extra_frame = FindUploadJobLocked(extra_state);
+                    if (extra_frame < 0)
+                        break;
+                    if (extra_state != Prepared)
+                    {
+                        g.states[static_cast<size_t>(extra_frame)] = extra_state;
+                        break;
+                    }
+                    if (!TryConsumeUploadPermitLocked())
+                    {
+                        g.states[static_cast<size_t>(extra_frame)] = extra_state;
+                        break;
+                    }
+                    const int extra_slot = AcquireUploadSlotLocked(extra_frame);
+                    if (extra_slot < 0)
+                    {
+                        g.states[static_cast<size_t>(extra_frame)] = extra_state;
+                        break;
+                    }
+                    PublishSlotReservedStable(static_cast<size_t>(extra_slot));
+                    batch.push_back(BatchJob {
+                        extra_frame,
+                        extra_slot,
+                        g.prepared_ready_time[static_cast<size_t>(extra_frame)]
+                    });
+                }
+            }
+
+            std::vector<D3D12SharedTextureRing::DdsFileUpload> uploads;
+            uploads.reserve(batch.size());
+            for (const BatchJob& job : batch)
+            {
+                uploads.push_back(D3D12SharedTextureRing::DdsFileUpload {
+                    static_cast<size_t>(job.slot),
+                    job.frame,
+                    g.probe.files[static_cast<size_t>(job.frame)]
+                });
+            }
+
+            const bool ok = g.ring.UploadBc6DdsFilesToSlots(
+                uploads,
+                g.probe.first_frame.payload_offset,
+                g.probe.first_frame.payload_bytes,
+                error);
+            const double upload_total_ms = g.ring.LastUploadMs();
+            const auto upload_finished = Clock::now();
+            for (const BatchJob& job : batch)
+            {
+                double publish_ms = 0.0;
+                double prepare_to_resident_ms = 0.0;
+                int resident_after = 0;
+                {
+                    std::scoped_lock lock(g.mutex);
+                    const size_t ring_slot = static_cast<size_t>(job.slot);
+                    if (ok)
+                    {
+                        if (ring_slot < g.slot_to_frame.size())
+                        {
+                            const int old_frame = g.slot_to_frame[ring_slot];
+                            if (old_frame >= 0 && old_frame < static_cast<int>(g.frame_to_slot.size()))
+                            {
+                                g.frame_to_slot[static_cast<size_t>(old_frame)] = -1;
+                                if (g.states[static_cast<size_t>(old_frame)] == Resident)
+                                    g.states[static_cast<size_t>(old_frame)] = Missing;
+                            }
+                            g.slot_to_frame[ring_slot] = job.frame;
+                        }
+                        if (job.frame >= 0 && job.frame < static_cast<int>(g.frame_to_slot.size()))
+                            g.frame_to_slot[static_cast<size_t>(job.frame)] = job.slot;
+                        g.states[static_cast<size_t>(job.frame)] = Resident;
+                        ++g.uploads;
+                        g.current = job.frame;
+                        const auto publish_started = Clock::now();
+                        PublishSlotStable(ring_slot);
+                        publish_ms = MsBetween(publish_started, Clock::now());
+                        prepare_to_resident_ms = job.prepared_at.time_since_epoch().count() != 0
+                            ? MsBetween(job.prepared_at, upload_finished)
+                            : upload_total_ms;
+                        resident_after = ResidentCountLocked();
+                    }
+                    else
+                    {
+                        if (ring_slot < g.slot_to_frame.size())
+                            g.slot_to_frame[ring_slot] = -1;
+                        g.states[static_cast<size_t>(job.frame)] = Missing;
+                    }
+                }
+                if (ok)
+                {
+                    const double job_queue_wait_ms = job.prepared_at.time_since_epoch().count() != 0
+                        ? MsBetween(job.prepared_at, upload_started)
+                        : 0.0;
+                    TraceRamUploadRow(
+                        job.frame,
+                        job.slot,
+                        static_cast<size_t>(g.probe.first_frame.payload_bytes),
+                        job_queue_wait_ms,
+                        upload_total_ms,
+                        publish_ms,
+                        prepare_to_resident_ms,
+                        resident_after);
+                }
+            }
+            if (!ok)
+                std::wcerr << L"d3d12 batch upload failed: " << error << L"\n";
+            g.free_cv.notify_one();
+            continue;
+        }
+        const bool ok = direct_storage_dds
+            ? g.ring.UploadBc6DdsFileToSlot(
                 ring_slot,
                 frame_index,
-                *frame,
-                g.final_bc6_cache_enabled ? &new_bc6_payload : nullptr,
-                error));
+                g.probe.files[static_cast<size_t>(frame_index)],
+                g.probe.first_frame.payload_offset,
+                g.probe.first_frame.payload_bytes,
+                error)
+            : (source_state == RamCached
+                ? (cached_bc6_payload && g.ring.UploadBc6PayloadToSlot(ring_slot, frame_index, *cached_bc6_payload, error))
+                : (frame && g.ring.UploadPreparedCudaToSlot(
+                    ring_slot,
+                    frame_index,
+                    *frame,
+                    g.final_bc6_cache_enabled ? &new_bc6_payload : nullptr,
+                    error)));
         const double reconstruct_ms = g.ring.LastReconstructMs();
         const double cuda_copy_ms = g.ring.LastCudaCopyMs();
         const double bc6_ms = g.ring.LastBc6DispatchMs();
@@ -1367,6 +1637,18 @@ void UploadWorker()
                 frame_index,
                 ring_slot_id,
                 cached_bc6_payload->size(),
+                queue_wait_ms,
+                upload_total_ms,
+                publish_ms,
+                prepare_to_resident_ms,
+                resident_after);
+        }
+        else if (ok && direct_storage_dds)
+        {
+            TraceRamUploadRow(
+                frame_index,
+                ring_slot_id,
+                static_cast<size_t>(g.probe.first_frame.payload_bytes),
                 queue_wait_ms,
                 upload_total_ms,
                 publish_ms,
@@ -1495,6 +1777,14 @@ int wmain(int argc, wchar_t** argv)
             g.disk_bc6_cache_enabled = false;
             g.disk_bc6_cache_dir.clear();
         }
+        else if (arg == L"--direct-storage-dds" || arg == L"--dstorage-dds")
+        {
+            g.direct_storage_dds_enabled = true;
+        }
+        else if (arg == L"--no-direct-storage-dds" || arg == L"--no-dstorage-dds")
+        {
+            g.direct_storage_dds_enabled = false;
+        }
         else if (arg == L"--trace-log" && (i + 1) < argc)
         {
             g.trace_log_path = argv[++i];
@@ -1522,6 +1812,7 @@ int wmain(int argc, wchar_t** argv)
                << L" diskBc6Cache=" << (g.disk_bc6_cache_enabled ? L"true" : L"false")
                << L" ramCacheWindow=" << g.ram_cache_window_frames
                << L" ramCacheBudgetPercent=" << g.ram_cache_budget_percent
+               << L" directStorageDds=" << (g.direct_storage_dds_enabled ? L"true" : L"false")
                << L" parentPid=" << g.parent_pid << L"\n";
 
     if (g.parent_pid != 0)
@@ -1541,7 +1832,14 @@ int wmain(int argc, wchar_t** argv)
         return 2;
     }
     std::wcerr << L"probe ok frames=" << g.probe.files.size()
-               << L" size=" << g.probe.first_frame.width << L"x" << g.probe.first_frame.height << L"\n";
+               << L" size=" << g.probe.first_frame.width << L"x" << g.probe.first_frame.height
+               << L" source=" << (g.probe.is_dds_bc6u ? L"DDS_BC6U" : L"EXR")
+               << L"\n";
+    if (g.probe.is_dds_bc6u && g.output_format != D3D12SharedTextureRing::OutputFormat::Bc6u)
+    {
+        std::wcerr << L"DDS BC6U input requires BC6U output format.\n";
+        return 2;
+    }
     if (g.disk_bc6_cache_enabled)
     {
         if (g.output_format != D3D12SharedTextureRing::OutputFormat::Bc6u)
@@ -1584,11 +1882,26 @@ int wmain(int argc, wchar_t** argv)
         protocol_format,
         dwab_stream_sizing::kDefaultPlaybackFps,
         kRingSlots - dwab_stream_sizing::kRingGuardSlots);
+    const bool direct_storage_dds_sequence = g.direct_storage_dds_enabled && g.probe.is_dds_bc6u;
+    if (direct_storage_dds_sequence)
+    {
+        g.hybrid_cache_enabled = false;
+        g.final_bc6_cache_enabled = false;
+        g.disk_bc6_cache_enabled = false;
+        g.ram_cache_window_frames = 0;
+    }
     const bool auto_active_window = g.active_window_slots <= 0;
     const bool auto_prepare_ahead = g.prepare_ahead_frames <= 0;
     int requested_active_window = auto_active_window
         ? desired_sizing.active_window_frames
         : g.active_window_slots;
+    if (direct_storage_dds_sequence)
+    {
+        requested_active_window = (auto_active_window ||
+            requested_active_window > dwab_stream_sizing::kDirectStorageDdsActiveWindowFrames)
+            ? dwab_stream_sizing::kDirectStorageDdsActiveWindowFrames
+            : requested_active_window;
+    }
     const size_t budgeted_ring_slots = BudgetedRingSlotCount(
         g.probe.first_frame.width,
         g.probe.first_frame.height,
@@ -1601,13 +1914,17 @@ int wmain(int argc, wchar_t** argv)
     g.active_window_slots = std::min<int>(
         requested_active_window,
         std::max<int>(1, static_cast<int>(ring_slots) - dwab_stream_sizing::kRingGuardSlots));
+    const int prepare_lead = direct_storage_dds_sequence
+        ? dwab_stream_sizing::kDirectStorageDdsPrepareLeadFrames
+        : dwab_stream_sizing::kPrepareLeadFrames;
+    const int max_prepare_ahead = g.active_window_slots + prepare_lead;
     g.prepare_ahead_frames = auto_prepare_ahead
         ? std::min<int>(
             static_cast<int>(std::max<size_t>(1, g.probe.files.size())),
-            g.active_window_slots + dwab_stream_sizing::kPrepareLeadFrames)
+            max_prepare_ahead)
         : std::min<int>(
             static_cast<int>(std::max<size_t>(1, g.probe.files.size())),
-            std::max<int>(g.active_window_slots, g.prepare_ahead_frames));
+            std::max<int>(g.active_window_slots, std::min<int>(g.prepare_ahead_frames, max_prepare_ahead)));
     if (g.hybrid_cache_enabled)
     {
         g.ram_cache_budget_bytes = QuerySystemRamCacheBudgetBytes();
@@ -1643,9 +1960,21 @@ int wmain(int argc, wchar_t** argv)
         std::wcerr << L"d3d12 ring failed: " << error << L"\n";
         return 3;
     }
+    if (g.probe.is_dds_bc6u && g.direct_storage_dds_enabled)
+    {
+        const auto prime_started = Clock::now();
+        if (!g.ring.PrimeDirectStorage(error))
+        {
+            std::wcerr << L"DirectStorage prime failed: " << error << L"\n";
+            return 3;
+        }
+        std::wcerr << L"DirectStorage DDS path primed in "
+                   << MsBetween(prime_started, Clock::now()) << L" ms\n";
+    }
     g.final_bc6_cache_enabled =
         g.hybrid_cache_enabled &&
-        g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u;
+        g.output_format == D3D12SharedTextureRing::OutputFormat::Bc6u &&
+        !(g.probe.is_dds_bc6u && g.direct_storage_dds_enabled);
     if (g.final_bc6_cache_enabled)
     {
         const std::wstring encoder_name = stream_name + L"_RamEncoder";
@@ -1693,7 +2022,7 @@ int wmain(int argc, wchar_t** argv)
         g.trace_log.open(g.trace_log_path, std::ios::binary);
         if (g.trace_log)
         {
-            g.trace_log << "event,frame,slot,prepareTotalMs,fileReadMs,cpuDwabDecodeMs,acHuffmanMs,dcDecodeMs,acMetaScanMs,queueWaitMs,cudaReconstructMs,cudaToD3DCopyMs,bc6CompressUploadMs,uploadTotalMs,publishMs,prepareToResidentMs,uploads,prepares,resident,activeWindow,requestedFrame\n";
+            g.trace_log << "event,frame,slot,prepareTotalMs,fileReadMs,cpuDwabDecodeMs,acHuffmanMs,dcDecodeMs,acMetaScanMs,queueWaitMs,cudaReconstructMs,cudaToD3DCopyMs,bc6CompressUploadMs,uploadTotalMs,publishMs,prepareToResidentMs,uploads,prepares,resident,activeWindow,requestedFrame,payloadBytes,ddsSlotCreateMs,ddsSetupMs,dstorageOpenMs,dstorageSubmitMs,dstorageWaitMs,ddsRepackEncodeMs,ddsExecuteWaitMs,ddsDirectTexture\n";
         }
         else
         {
@@ -1710,10 +2039,12 @@ int wmain(int argc, wchar_t** argv)
     std::thread uploader(UploadWorker);
 
     const auto started = std::chrono::steady_clock::now();
+    auto next_stats_publish = started;
     int last_report = -1;
     uint64_t last_request_serial = g.shared ? g.shared->request_serial : 0;
     while (!g.stop.load())
     {
+        const auto loop_now = std::chrono::steady_clock::now();
         if (g.parent_process && WaitForSingleObject(g.parent_process, 0) == WAIT_OBJECT_0)
         {
             std::wcerr << L"parent process exited; shutting down sidecar\n";
@@ -1724,17 +2055,27 @@ int wmain(int argc, wchar_t** argv)
         if (request_serial != last_request_serial)
         {
             last_request_serial = request_serial;
-            PublishAllSlotsStable();
+            if (!direct_storage_dds_sequence)
+                PublishAllSlotsStable();
             g.cv.notify_one();
         }
 
         const int uploaded = g.uploads.load();
+        if (!direct_storage_dds_sequence)
         {
             std::scoped_lock lock(g.mutex);
             EvictRamCacheLocked();
         }
-        PublishStats(dwab_stream::StreamState::Caching);
-        if (uploaded != last_report && (uploaded % 30) == 0)
+        const auto stats_interval = direct_storage_dds_sequence
+            ? std::chrono::milliseconds(250)
+            : std::chrono::milliseconds(16);
+        if (loop_now >= next_stats_publish)
+        {
+            PublishStats(dwab_stream::StreamState::Caching);
+            next_stats_publish = loop_now + stats_interval;
+        }
+        const int report_interval = (g.direct_storage_dds_enabled && g.probe.is_dds_bc6u) ? 240 : 30;
+        if (!direct_storage_dds_sequence && uploaded != last_report && (uploaded % report_interval) == 0)
         {
             last_report = uploaded;
             int ram_cached = 0;

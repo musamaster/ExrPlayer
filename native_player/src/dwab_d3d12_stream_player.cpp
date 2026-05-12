@@ -18,6 +18,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -41,6 +42,11 @@ constexpr uint32_t kMaxBackBufferCount = 8;
 constexpr uint32_t kDefaultBackBufferCount = 8;
 constexpr UINT kDefaultSwapchainFrameLatency = 2;
 constexpr UINT kSwapchainFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+constexpr int kDebugOverlayWidth = 420;
+constexpr int kDebugOverlayHeight = 136;
+constexpr int kDebugOverlayPadding = 14;
+constexpr uint32_t kDebugOverlayTextureWidth = 512;
+constexpr uint32_t kDebugOverlayTextureHeight = 176;
 
 enum class DisplayTransform
 {
@@ -86,6 +92,7 @@ struct Options
     bool direct_storage_dds = false;
     std::filesystem::path disk_bc6_cache_dir;
     bool dxgi_stats = false;
+    bool debug_overlay = false;
     DisplayTransform display_transform = DisplayTransform::OcioAces13Srgb;
 };
 
@@ -112,6 +119,14 @@ struct ProcessHandle
         if (process)
             CloseHandle(process);
     }
+};
+
+struct VideoMemoryStats
+{
+    bool valid = false;
+    uint64_t usage_mib = 0;
+    uint64_t budget_mib = 0;
+    uint64_t available_mib = 0;
 };
 
 std::wstring HresultMessage(const wchar_t* stage, HRESULT hr)
@@ -466,6 +481,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         {
             options.dxgi_stats = true;
         }
+        else if (arg == L"--debug-overlay")
+        {
+            options.debug_overlay = true;
+        }
         else if (arg == L"--fullscreen")
         {
             options.fullscreen = true;
@@ -490,8 +509,8 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--disk-bc6-cache [dir]] [--direct-storage-dds] [--no-title] [--present0] [--software-pace] [--submit-lead-ms N] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N] [--producer-upload-interval N]\n"
-                << L"Keys: Space play/pause, Left/Right step, Esc quit.\n";
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--disk-bc6-cache [dir]] [--direct-storage-dds] [--no-title] [--present0] [--software-pace] [--submit-lead-ms N] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--debug-overlay] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N] [--producer-upload-interval N]\n"
+                << L"Keys: Space play/pause, D debug overlay, R rotate canvas, Left/Right step, Esc quit.\n";
             return false;
         }
         else if (arg.size() > 2 && arg[0] == L'-' && arg[1] == L'-')
@@ -906,15 +925,29 @@ cbuffer ViewConstants : register(b0)
 {
     float2 visible_uv_scale;
     float2 visible_uv_bias;
+    float4 draw_params;
 };
 
 )";
         out_shader += generated_ocio;
         out_shader += R"(
 
+float2 RotateCanvasUv(float2 uv)
+{
+    int turns = ((int)round(draw_params.x)) & 3;
+    if (turns == 1)
+        return float2(uv.y, 1.0 - uv.x);
+    if (turns == 2)
+        return float2(1.0 - uv.x, 1.0 - uv.y);
+    if (turns == 3)
+        return float2(1.0 - uv.y, uv.x);
+    return uv;
+}
+
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
-    float4 sample = frame_tex.Sample(frame_sampler, uv * visible_uv_scale + visible_uv_bias);
+    float2 rotated_uv = RotateCanvasUv(uv);
+    float4 sample = frame_tex.Sample(frame_sampler, rotated_uv * visible_uv_scale + visible_uv_bias);
     float4 display = OCIOConvert(float4(sample.rgb, 1.0));
     return float4(display.rgb, 1.0);
 }
@@ -970,6 +1003,18 @@ public:
     {
         WaitForGpu();
         frame_latency_waitable_ = nullptr;
+        if (debug_overlay_upload_mapped_ && debug_overlay_upload_)
+        {
+            debug_overlay_upload_->Unmap(0, nullptr);
+            debug_overlay_upload_mapped_ = nullptr;
+        }
+        if (debug_overlay_font_)
+        {
+            DeleteObject(debug_overlay_font_);
+            debug_overlay_font_ = nullptr;
+        }
+        debug_overlay_texture_.Reset();
+        debug_overlay_upload_.Reset();
         slot_textures_.clear();
         textures_.clear();
         for (auto& buffer : backbuffers_)
@@ -1038,6 +1083,24 @@ public:
     void SetCollectDxgiStats(bool enabled)
     {
         collect_dxgi_stats_ = enabled;
+    }
+
+    void SetDebugOverlayEnabled(bool enabled)
+    {
+        debug_overlay_enabled_ = enabled;
+    }
+
+    void SetDebugOverlayText(const std::wstring& text)
+    {
+        if (text == debug_overlay_text_)
+            return;
+        debug_overlay_text_ = text;
+        RenderDebugOverlayBitmap();
+    }
+
+    void SetCanvasRotationQuarters(int quarters)
+    {
+        canvas_rotation_quarters_ = ((quarters % 4) + 4) % 4;
     }
 
     bool PrepareTextureSrv(uint32_t slot_index, const wchar_t* texture_name, std::wstring& error)
@@ -1135,6 +1198,28 @@ public:
         return true;
     }
 
+    VideoMemoryStats QueryVideoMemory() const
+    {
+        VideoMemoryStats stats {};
+        if (!adapter3_)
+            return stats;
+
+        DXGI_QUERY_VIDEO_MEMORY_INFO info {};
+        if (FAILED(adapter3_->QueryVideoMemoryInfo(
+                0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                &info)))
+        {
+            return stats;
+        }
+
+        stats.valid = true;
+        stats.usage_mib = info.CurrentUsage / dwab_stream_sizing::kMiB;
+        stats.budget_mib = info.Budget / dwab_stream_sizing::kMiB;
+        stats.available_mib = info.AvailableForReservation / dwab_stream_sizing::kMiB;
+        return stats;
+    }
+
 private:
     bool RenderPreparedTexture(
         uint32_t,
@@ -1187,8 +1272,11 @@ private:
         const float client_height = static_cast<float>(std::max<LONG>(1, rc.bottom - rc.top));
         visible_width = visible_width > 0 ? visible_width : width;
         visible_height = visible_height > 0 ? visible_height : height;
-        const float source_width = static_cast<float>(std::max<uint32_t>(1, visible_width));
-        const float source_height = static_cast<float>(std::max<uint32_t>(1, visible_height));
+        const bool rotated_sideways = (canvas_rotation_quarters_ & 1) != 0;
+        const uint32_t canvas_width = rotated_sideways ? visible_height : visible_width;
+        const uint32_t canvas_height = rotated_sideways ? visible_width : visible_height;
+        const float source_width = static_cast<float>(std::max<uint32_t>(1, canvas_width));
+        const float source_height = static_cast<float>(std::max<uint32_t>(1, canvas_height));
         const float scale = std::min(client_width / source_width, client_height / source_height);
         const float draw_width = std::max(1.0f, source_width * scale);
         const float draw_height = std::max(1.0f, source_height * scale);
@@ -1206,15 +1294,20 @@ private:
         list_->SetDescriptorHeaps(1, heaps);
         list_->SetGraphicsRootSignature(root_signature_.Get());
         list_->SetGraphicsRootDescriptorTable(0, srv);
-        const float uv_constants[4] {
+        const float uv_constants[8] {
             static_cast<float>(std::min<uint32_t>(visible_width, width)) / static_cast<float>(std::max<uint32_t>(1, width)),
             static_cast<float>(std::min<uint32_t>(visible_height, height)) / static_cast<float>(std::max<uint32_t>(1, height)),
             0.0f,
+            0.0f,
+            static_cast<float>(canvas_rotation_quarters_),
+            0.0f,
+            0.0f,
             0.0f
         };
-        list_->SetGraphicsRoot32BitConstants(1, 4, uv_constants, 0);
+        list_->SetGraphicsRoot32BitConstants(1, 8, uv_constants, 0);
         list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list_->DrawInstanced(3, 1, 0, 0);
+        DrawDebugOverlay(client_width, client_height);
 
         std::swap(backbuffer_barrier.Transition.StateBefore, backbuffer_barrier.Transition.StateAfter);
         list_->ResourceBarrier(1, &backbuffer_barrier);
@@ -1305,6 +1398,8 @@ private:
             error = HresultMessage(L"D3D12CreateDevice", hr);
             return false;
         }
+        if (chosen)
+            chosen.As(&adapter3_);
 
         D3D12_COMMAND_QUEUE_DESC queue_desc {};
         queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -1437,7 +1532,7 @@ private:
 
         D3D12_DESCRIPTOR_HEAP_DESC srv_desc {};
         srv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        srv_desc.NumDescriptors = dwab_stream::kMaxSlots;
+        srv_desc.NumDescriptors = dwab_stream::kMaxSlots + 1;
         srv_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         HRESULT hr = device_->CreateDescriptorHeap(&srv_desc, IID_PPV_ARGS(srv_heap_.GetAddressOf()));
         if (FAILED(hr))
@@ -1458,7 +1553,256 @@ private:
                 return false;
             }
         }
+        return CreateDebugOverlayResources(error);
+    }
+
+    bool CreateDebugOverlayResources(std::wstring& error)
+    {
+        debug_overlay_upload_pitch_ = (kDebugOverlayTextureWidth * 4u + 255u) & ~255u;
+        const uint64_t upload_bytes =
+            static_cast<uint64_t>(debug_overlay_upload_pitch_) * kDebugOverlayTextureHeight;
+
+        D3D12_HEAP_PROPERTIES default_heap {};
+        default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+
+        D3D12_RESOURCE_DESC texture_desc {};
+        texture_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        texture_desc.Width = kDebugOverlayTextureWidth;
+        texture_desc.Height = kDebugOverlayTextureHeight;
+        texture_desc.DepthOrArraySize = 1;
+        texture_desc.MipLevels = 1;
+        texture_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        texture_desc.SampleDesc.Count = 1;
+        texture_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+
+        HRESULT hr = device_->CreateCommittedResource(
+            &default_heap,
+            D3D12_HEAP_FLAG_NONE,
+            &texture_desc,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            nullptr,
+            IID_PPV_ARGS(debug_overlay_texture_.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CreateCommittedResource(DebugOverlayTexture)", hr);
+            return false;
+        }
+
+        D3D12_HEAP_PROPERTIES upload_heap {};
+        upload_heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+
+        D3D12_RESOURCE_DESC upload_desc {};
+        upload_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        upload_desc.Width = upload_bytes;
+        upload_desc.Height = 1;
+        upload_desc.DepthOrArraySize = 1;
+        upload_desc.MipLevels = 1;
+        upload_desc.SampleDesc.Count = 1;
+        upload_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        hr = device_->CreateCommittedResource(
+            &upload_heap,
+            D3D12_HEAP_FLAG_NONE,
+            &upload_desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr,
+            IID_PPV_ARGS(debug_overlay_upload_.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CreateCommittedResource(DebugOverlayUpload)", hr);
+            return false;
+        }
+
+        hr = debug_overlay_upload_->Map(0, nullptr, reinterpret_cast<void**>(&debug_overlay_upload_mapped_));
+        if (FAILED(hr) || !debug_overlay_upload_mapped_)
+        {
+            error = HresultMessage(L"Map(DebugOverlayUpload)", hr);
+            return false;
+        }
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc {};
+        srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv_desc.Texture2D.MipLevels = 1;
+
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += static_cast<SIZE_T>(dwab_stream::kMaxSlots) * srv_stride_;
+        device_->CreateShaderResourceView(debug_overlay_texture_.Get(), &srv_desc, cpu);
+
+        debug_overlay_font_ = CreateFontW(
+            -18,
+            0,
+            0,
+            0,
+            FW_SEMIBOLD,
+            FALSE,
+            FALSE,
+            FALSE,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            FIXED_PITCH | FF_MODERN,
+            L"Cascadia Mono");
+
+        RenderDebugOverlayBitmap();
         return true;
+    }
+
+    void RenderDebugOverlayBitmap()
+    {
+        if (!debug_overlay_upload_mapped_)
+            return;
+
+        BITMAPINFO info {};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = static_cast<LONG>(kDebugOverlayTextureWidth);
+        info.bmiHeader.biHeight = -static_cast<LONG>(kDebugOverlayTextureHeight);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+
+        void* dib_bits = nullptr;
+        HDC screen_dc = GetDC(nullptr);
+        HBITMAP dib = CreateDIBSection(screen_dc, &info, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
+        HDC dc = dib ? CreateCompatibleDC(screen_dc) : nullptr;
+        if (screen_dc)
+            ReleaseDC(nullptr, screen_dc);
+        if (!dib || !dc || !dib_bits)
+        {
+            if (dc)
+                DeleteDC(dc);
+            if (dib)
+                DeleteObject(dib);
+            return;
+        }
+
+        HGDIOBJ old_bitmap = SelectObject(dc, dib);
+        RECT rc { 0, 0, static_cast<LONG>(kDebugOverlayTextureWidth), static_cast<LONG>(kDebugOverlayTextureHeight) };
+        HBRUSH background = CreateSolidBrush(RGB(8, 10, 12));
+        FillRect(dc, &rc, background);
+        DeleteObject(background);
+
+        HBRUSH border = CreateSolidBrush(RGB(83, 105, 120));
+        FrameRect(dc, &rc, border);
+        DeleteObject(border);
+
+        SetBkMode(dc, TRANSPARENT);
+        HGDIOBJ font = debug_overlay_font_
+            ? reinterpret_cast<HGDIOBJ>(debug_overlay_font_)
+            : GetStockObject(ANSI_FIXED_FONT);
+        HGDIOBJ old_font = SelectObject(dc, font);
+        RECT title_rc { 16, 12, static_cast<LONG>(kDebugOverlayTextureWidth - 16), 38 };
+        SetTextColor(dc, RGB(130, 218, 255));
+        DrawTextW(dc, L"DWAB DEBUG", -1, &title_rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+
+        RECT text_rc { 16, 44, static_cast<LONG>(kDebugOverlayTextureWidth - 16), static_cast<LONG>(kDebugOverlayTextureHeight - 12) };
+        SetTextColor(dc, RGB(235, 244, 249));
+        DrawTextW(dc, debug_overlay_text_.c_str(), -1, &text_rc, DT_LEFT | DT_TOP | DT_NOPREFIX);
+
+        SelectObject(dc, old_font);
+        SelectObject(dc, old_bitmap);
+
+        const uint8_t* src_base = static_cast<const uint8_t*>(dib_bits);
+        for (uint32_t y = 0; y < kDebugOverlayTextureHeight; ++y)
+        {
+            uint8_t* dst = debug_overlay_upload_mapped_ + static_cast<size_t>(y) * debug_overlay_upload_pitch_;
+            const uint8_t* src = src_base + static_cast<size_t>(y) * kDebugOverlayTextureWidth * 4u;
+            for (uint32_t x = 0; x < kDebugOverlayTextureWidth; ++x)
+            {
+                const uint8_t b = src[x * 4u + 0u];
+                const uint8_t g = src[x * 4u + 1u];
+                const uint8_t r = src[x * 4u + 2u];
+                const bool is_panel = r <= 12 && g <= 14 && b <= 16;
+                dst[x * 4u + 0u] = r;
+                dst[x * 4u + 1u] = g;
+                dst[x * 4u + 2u] = b;
+                dst[x * 4u + 3u] = is_panel ? 215u : 255u;
+            }
+        }
+
+        DeleteDC(dc);
+        DeleteObject(dib);
+        debug_overlay_dirty_ = true;
+    }
+
+    void UploadDebugOverlayIfNeeded(ID3D12GraphicsCommandList* list)
+    {
+        if (!debug_overlay_dirty_ || !debug_overlay_texture_ || !debug_overlay_upload_)
+            return;
+
+        D3D12_RESOURCE_BARRIER barrier = Transition(
+            debug_overlay_texture_.Get(),
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST);
+        list->ResourceBarrier(1, &barrier);
+
+        D3D12_TEXTURE_COPY_LOCATION dst {};
+        dst.pResource = debug_overlay_texture_.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.SubresourceIndex = 0;
+
+        D3D12_TEXTURE_COPY_LOCATION src {};
+        src.pResource = debug_overlay_upload_.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset = 0;
+        src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        src.PlacedFootprint.Footprint.Width = kDebugOverlayTextureWidth;
+        src.PlacedFootprint.Footprint.Height = kDebugOverlayTextureHeight;
+        src.PlacedFootprint.Footprint.Depth = 1;
+        src.PlacedFootprint.Footprint.RowPitch = debug_overlay_upload_pitch_;
+
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        list->ResourceBarrier(1, &barrier);
+        debug_overlay_dirty_ = false;
+    }
+
+    void DrawDebugOverlay(float client_width, float client_height)
+    {
+        if (!debug_overlay_enabled_ || !debug_overlay_texture_ || !debug_overlay_pipeline_)
+            return;
+
+        UploadDebugOverlayIfNeeded(list_.Get());
+
+        D3D12_VIEWPORT overlay_viewport {};
+        overlay_viewport.Width = client_width;
+        overlay_viewport.Height = client_height;
+        overlay_viewport.MaxDepth = 1.0f;
+        list_->RSSetViewports(1, &overlay_viewport);
+
+        D3D12_GPU_DESCRIPTOR_HANDLE overlay_srv = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+        overlay_srv.ptr += static_cast<UINT64>(dwab_stream::kMaxSlots) * srv_stride_;
+
+        const float overlay_width = std::min<float>(
+            static_cast<float>(kDebugOverlayWidth),
+            std::max(1.0f, client_width - static_cast<float>(kDebugOverlayPadding * 2)));
+        const float overlay_height = std::min<float>(
+            static_cast<float>(kDebugOverlayHeight),
+            std::max(1.0f, client_height - static_cast<float>(kDebugOverlayPadding * 2)));
+        const float left = (static_cast<float>(kDebugOverlayPadding) / client_width) * 2.0f - 1.0f;
+        const float right = ((static_cast<float>(kDebugOverlayPadding) + overlay_width) / client_width) * 2.0f - 1.0f;
+        const float top = 1.0f - (static_cast<float>(kDebugOverlayPadding) / client_height) * 2.0f;
+        const float bottom = 1.0f - ((static_cast<float>(kDebugOverlayPadding) + overlay_height) / client_height) * 2.0f;
+        const float constants[8] {
+            1.0f,
+            1.0f,
+            0.0f,
+            0.0f,
+            left,
+            top,
+            right,
+            bottom
+        };
+
+        list_->SetPipelineState(debug_overlay_pipeline_.Get());
+        list_->SetGraphicsRootDescriptorTable(0, overlay_srv);
+        list_->SetGraphicsRoot32BitConstants(1, 8, constants, 0);
+        list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list_->DrawInstanced(6, 1, 0, 0);
+        list_->SetPipelineState(pipeline_.Get());
     }
 
     bool CreatePipeline(std::wstring& error)
@@ -1476,10 +1820,10 @@ private:
         parameters[0].DescriptorTable.pDescriptorRanges = &range;
 
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         parameters[1].Constants.ShaderRegister = 0;
         parameters[1].Constants.RegisterSpace = 0;
-        parameters[1].Constants.Num32BitValues = 4;
+        parameters[1].Constants.Num32BitValues = 8;
 
         D3D12_STATIC_SAMPLER_DESC sampler {};
         sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -1535,19 +1879,83 @@ cbuffer ViewConstants : register(b0)
 {
     float2 visible_uv_scale;
     float2 visible_uv_bias;
+    float4 draw_params;
 };
+
+float2 RotateCanvasUv(float2 uv)
+{
+    int turns = ((int)round(draw_params.x)) & 3;
+    if (turns == 1)
+        return float2(uv.y, 1.0 - uv.x);
+    if (turns == 2)
+        return float2(1.0 - uv.x, 1.0 - uv.y);
+    if (turns == 3)
+        return float2(1.0 - uv.y, uv.x);
+    return uv;
+}
 
 float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 {
-    float4 c = frame_tex.Sample(frame_sampler, uv * visible_uv_scale + visible_uv_bias);
+    float2 rotated_uv = RotateCanvasUv(uv);
+    float4 c = frame_tex.Sample(frame_sampler, rotated_uv * visible_uv_scale + visible_uv_bias);
     // Raw viewport path: no color transform before the swapchain. SDR UNORM
     // scanout will still clamp display output, but cached BC6U data is untouched.
     return float4(c.rgb, 1.0);
 }
 )";
+        constexpr const char* overlay_vertex_shader = R"(
+cbuffer DrawConstants : register(b0)
+{
+    float2 unused_uv_scale;
+    float2 unused_uv_bias;
+    float4 overlay_rect;
+};
+
+struct VSOut
+{
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+VSOut main(uint id : SV_VertexID)
+{
+    float2 pos[6] = {
+        float2(overlay_rect.x, overlay_rect.y),
+        float2(overlay_rect.z, overlay_rect.y),
+        float2(overlay_rect.x, overlay_rect.w),
+        float2(overlay_rect.x, overlay_rect.w),
+        float2(overlay_rect.z, overlay_rect.y),
+        float2(overlay_rect.z, overlay_rect.w)
+    };
+    float2 uv[6] = {
+        float2(0.0, 0.0),
+        float2(1.0, 0.0),
+        float2(0.0, 1.0),
+        float2(0.0, 1.0),
+        float2(1.0, 0.0),
+        float2(1.0, 1.0)
+    };
+    VSOut outv;
+    outv.position = float4(pos[id], 0.0, 1.0);
+    outv.uv = uv[id];
+    return outv;
+}
+)";
+
+        constexpr const char* overlay_pixel_shader = R"(
+Texture2D<float4> overlay_tex : register(t0);
+SamplerState overlay_sampler : register(s0);
+
+float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+    return overlay_tex.Sample(overlay_sampler, uv);
+}
+)";
 
         ComPtr<ID3DBlob> vs;
         ComPtr<ID3DBlob> ps;
+        ComPtr<ID3DBlob> overlay_vs;
+        ComPtr<ID3DBlob> overlay_ps;
         ComPtr<ID3DBlob> shader_error;
         hr = D3DCompile(vertex_shader, strlen(vertex_shader), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, vs.GetAddressOf(), shader_error.ReleaseAndGetAddressOf());
         if (FAILED(hr))
@@ -1569,6 +1977,18 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
             error = HresultMessage(L"D3DCompile(PS)", hr);
             return false;
         }
+        hr = D3DCompile(overlay_vertex_shader, strlen(overlay_vertex_shader), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, overlay_vs.GetAddressOf(), shader_error.ReleaseAndGetAddressOf());
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"D3DCompile(Overlay VS)", hr);
+            return false;
+        }
+        hr = D3DCompile(overlay_pixel_shader, strlen(overlay_pixel_shader), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, overlay_ps.GetAddressOf(), shader_error.ReleaseAndGetAddressOf());
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"D3DCompile(Overlay PS)", hr);
+            return false;
+        }
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pso {};
         pso.pRootSignature = root_signature_.Get();
@@ -1587,6 +2007,23 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
         if (FAILED(hr))
         {
             error = HresultMessage(L"CreateGraphicsPipelineState", hr);
+            return false;
+        }
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC overlay_pso = pso;
+        overlay_pso.VS = { overlay_vs->GetBufferPointer(), overlay_vs->GetBufferSize() };
+        overlay_pso.PS = { overlay_ps->GetBufferPointer(), overlay_ps->GetBufferSize() };
+        overlay_pso.BlendState.RenderTarget[0].BlendEnable = TRUE;
+        overlay_pso.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
+        overlay_pso.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+        overlay_pso.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
+        overlay_pso.BlendState.RenderTarget[0].SrcBlendAlpha = D3D12_BLEND_ONE;
+        overlay_pso.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+        overlay_pso.BlendState.RenderTarget[0].BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        hr = device_->CreateGraphicsPipelineState(&overlay_pso, IID_PPV_ARGS(debug_overlay_pipeline_.GetAddressOf()));
+        if (FAILED(hr))
+        {
+            error = HresultMessage(L"CreateGraphicsPipelineState(DebugOverlay)", hr);
             return false;
         }
 
@@ -1736,6 +2173,7 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
 
     HWND hwnd_ = nullptr;
     ComPtr<IDXGIFactory6> factory_;
+    ComPtr<IDXGIAdapter3> adapter3_;
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12CommandQueue> queue_;
     ComPtr<IDXGISwapChain3> swapchain_;
@@ -1746,11 +2184,17 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     ComPtr<ID3D12GraphicsCommandList> list_;
     ComPtr<ID3D12RootSignature> root_signature_;
     ComPtr<ID3D12PipelineState> pipeline_;
+    ComPtr<ID3D12PipelineState> debug_overlay_pipeline_;
     ComPtr<ID3D12Fence> fence_;
+    ComPtr<ID3D12Resource> debug_overlay_texture_;
+    ComPtr<ID3D12Resource> debug_overlay_upload_;
     ComPtr<ID3D12Resource> backbuffers_[kMaxBackBufferCount];
     std::map<std::wstring, ComPtr<ID3D12Resource>> textures_;
     std::vector<std::wstring> srv_names_;
     std::vector<ComPtr<ID3D12Resource>> slot_textures_;
+    std::wstring debug_overlay_text_;
+    uint8_t* debug_overlay_upload_mapped_ = nullptr;
+    uint32_t debug_overlay_upload_pitch_ = 0;
     UINT rtv_stride_ = 0;
     UINT srv_stride_ = 0;
     UINT backbuffer_width_ = 0;
@@ -1761,6 +2205,10 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     UINT present_duration_ = 1;
     bool exclusive_fullscreen_ = false;
     bool collect_dxgi_stats_ = false;
+    bool debug_overlay_enabled_ = false;
+    bool debug_overlay_dirty_ = false;
+    HFONT debug_overlay_font_ = nullptr;
+    int canvas_rotation_quarters_ = 0;
     DisplayTransform display_transform_ = DisplayTransform::Linear;
     uint64_t frame_fence_values_[kMaxBackBufferCount] {};
     HANDLE fence_event_ = nullptr;
@@ -2002,9 +2450,74 @@ struct App
     uint64_t play_clock_tick = 1;
     int play_clock_start_frame = 0;
     size_t cache_only_start_index = 0;
+    int canvas_rotation_quarters = 0;
+    bool debug_overlay_visible = false;
+    std::wstring debug_overlay_text;
+    VideoMemoryStats debug_video_memory {};
+    std::chrono::steady_clock::time_point next_debug_overlay_update {};
 };
 
 App* g_app = nullptr;
+
+void DestroyDebugOverlay()
+{
+    if (!g_app)
+        return;
+    g_app->renderer.SetDebugOverlayEnabled(false);
+}
+
+std::wstring BuildDebugOverlayText()
+{
+    if (!g_app)
+        return {};
+
+    g_app->debug_video_memory = g_app->renderer.QueryVideoMemory();
+    const int total_frames = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
+
+    std::wstringstream ss;
+    ss << L"FRAME  " << g_app->current_frame << L" / " << (total_frames - 1) << L"\n";
+    ss << std::fixed << std::setprecision(1)
+       << L"FPS    " << g_app->present_stats.measured_fps << L"\n";
+    ss << L"VDROP  " << g_app->present_stats.visual_drop_frames << L"\n";
+    ss << L"ROT    " << (g_app->canvas_rotation_quarters * 90) << L" deg\n";
+    ss << L"VRAM   ";
+    if (g_app->debug_video_memory.valid)
+    {
+        ss << g_app->debug_video_memory.usage_mib << L" / "
+           << g_app->debug_video_memory.budget_mib << L" MiB";
+    }
+    else
+    {
+        ss << L"n/a";
+    }
+    return ss.str();
+}
+
+void UpdateDebugOverlay(bool force = false)
+{
+    if (!g_app || !g_app->debug_overlay_visible)
+        return;
+
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now < g_app->next_debug_overlay_update)
+        return;
+
+    g_app->debug_overlay_text = BuildDebugOverlayText();
+    g_app->next_debug_overlay_update = now + std::chrono::milliseconds(250);
+    g_app->renderer.SetDebugOverlayText(g_app->debug_overlay_text);
+}
+
+void ToggleDebugOverlay(HWND parent)
+{
+    (void)parent;
+    if (!g_app)
+        return;
+
+    g_app->debug_overlay_visible = !g_app->debug_overlay_visible;
+    g_app->renderer.SetDebugOverlayEnabled(g_app->debug_overlay_visible);
+    if (g_app->debug_overlay_visible)
+        UpdateDebugOverlay(true);
+}
 
 void ResetPlaybackClock(App& app)
 {
@@ -2052,6 +2565,31 @@ void DeferPlaybackClock(App& app, PlayerClock::duration frame_duration)
     // lets a missing frame recover without the producer chasing an ever-
     // advancing timeline or the render loop spinning on a past deadline.
     app.play_clock_epoch += frame_duration;
+}
+
+void RephasePlaybackClockIfBehind(
+    App& app,
+    PlayerClock::duration frame_duration,
+    int submit_lead_ms)
+{
+    if (!app.play_clock_valid)
+        return;
+
+    const auto next_present_time = PlaybackTickDeadline(app, frame_duration);
+    const auto submit_lead = std::chrono::milliseconds(std::max(0, submit_lead_ms));
+    const auto latest_submit_time = next_present_time - submit_lead;
+    const auto now = PlayerClock::now();
+
+    if (now <= latest_submit_time + std::chrono::milliseconds(1))
+        return;
+
+    // If the desktop scheduler or Present stalls us, do not burst through
+    // several frames to catch up. Re-anchor from the frame we just displayed
+    // so the next desired frame is always current + 1 at a fresh 60 Hz slot.
+    app.play_clock_epoch = now;
+    app.play_clock_tick = 1;
+    app.play_clock_start_frame = app.current_frame;
+    app.cache_only_start_index = app.cache_only_index;
 }
 
 void PermitPendingProducerUploadBeforePresent(void* context)
@@ -2271,8 +2809,10 @@ void ServiceProducerAfterPresent(bool frame_was_ready, int producer_frame)
         ++g_app->producer_upload_tick;
         if ((g_app->producer_upload_tick % static_cast<uint64_t>(std::max(1, g_app->options.producer_upload_interval))) == 0)
         {
-            const uint32_t grant = ready_runway < low_watermark ? 24u : 8u;
-            PermitProducerUploads(shared, grant, 128);
+            if (ready_runway < high_watermark)
+            {
+                PermitProducerUploads(shared, 1u, 1u);
+            }
         }
         return;
     }
@@ -2675,6 +3215,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             ResetPlaybackClock(*g_app);
             return 0;
         }
+        if (wparam == 'D')
+        {
+            ToggleDebugOverlay(hwnd);
+            return 0;
+        }
+        if (wparam == 'R')
+        {
+            g_app->canvas_rotation_quarters = (g_app->canvas_rotation_quarters + 1) & 3;
+            g_app->renderer.SetCanvasRotationQuarters(g_app->canvas_rotation_quarters);
+            if (!g_app->playing)
+                RenderCurrentFrame();
+            return 0;
+        }
         if (wparam == VK_RIGHT)
         {
             if (g_app->options.cache_only && !g_app->cache_only_frames.empty())
@@ -2711,7 +3264,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             std::wstring error;
             if (!g_app->renderer.Resize(error))
                 std::wcerr << L"resize failed: " << error << L"\n";
-            else
+            else if (!g_app->playing)
                 RenderCurrentFrame();
         }
         return 0;
@@ -2870,6 +3423,8 @@ int wmain(int argc, wchar_t** argv)
         std::wcerr << error << L"\n";
         return 5;
     }
+    if (app.options.debug_overlay)
+        ToggleDebugOverlay(hwnd);
     app.renderer.SetCollectDxgiStats(app.options.dxgi_stats);
     app.renderer.SetBeforePresentCallback(nullptr, nullptr);
     const std::wstring present_fence_name = MakePresentFenceName();
@@ -2914,12 +3469,14 @@ int wmain(int argc, wchar_t** argv)
             UpdateTitle(hwnd);
             next_title = now + std::chrono::seconds(1);
         }
+        UpdateDebugOverlay();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     RefreshSnapshotAndCache(1000);
     PrebindSharedTextureSlots();
     if (app.quit)
     {
+        DestroyDebugOverlay();
         app.renderer.Shutdown();
         if (app.sidecar.process)
             TerminateProcess(app.sidecar.process, 0);
@@ -2935,6 +3492,7 @@ int wmain(int argc, wchar_t** argv)
         if (cached_frames <= 0)
         {
             std::wcerr << L"cache-only mode has no contiguous resident frames to play.\n";
+            DestroyDebugOverlay();
             app.renderer.Shutdown();
             if (app.sidecar.process)
                 TerminateProcess(app.sidecar.process, 0);
@@ -3017,6 +3575,7 @@ int wmain(int argc, wchar_t** argv)
                     Sleep(0);
                 }
                 AdvancePlaybackClock(app);
+                RephasePlaybackClockIfBehind(app, frame_duration, app.options.submit_lead_ms);
             }
             else
             {
@@ -3080,7 +3639,10 @@ int wmain(int argc, wchar_t** argv)
                 QueryPerformanceCounter(&service_finished);
                 app.last_service_ms = app.present_stats.TicksToMs(service_finished.QuadPart - service_started.QuadPart);
                 if (next_ready && app.last_presented)
+                {
                     AdvancePlaybackClock(app);
+                    RephasePlaybackClockIfBehind(app, frame_duration, app.options.submit_lead_ms);
+                }
                 else
                     DeferPlaybackClock(app, frame_duration);
             }
@@ -3102,10 +3664,12 @@ int wmain(int argc, wchar_t** argv)
             UpdateTitle(hwnd);
             next_title = now + std::chrono::seconds(1);
         }
+        UpdateDebugOverlay();
     }
 
     PrintPresentSummary();
     WritePresentLog();
+    DestroyDebugOverlay();
     app.renderer.Shutdown();
     if (app.sidecar.process)
         TerminateProcess(app.sidecar.process, 0);

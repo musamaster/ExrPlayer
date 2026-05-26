@@ -21,6 +21,8 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <atomic>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -42,11 +44,11 @@ constexpr uint32_t kMaxBackBufferCount = 8;
 constexpr uint32_t kDefaultBackBufferCount = 8;
 constexpr UINT kDefaultSwapchainFrameLatency = 2;
 constexpr UINT kSwapchainFlags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-constexpr int kDebugOverlayWidth = 420;
-constexpr int kDebugOverlayHeight = 136;
+constexpr int kDebugOverlayWidth = 470;
+constexpr int kDebugOverlayHeight = 164;
 constexpr int kDebugOverlayPadding = 14;
 constexpr uint32_t kDebugOverlayTextureWidth = 512;
-constexpr uint32_t kDebugOverlayTextureHeight = 176;
+constexpr uint32_t kDebugOverlayTextureHeight = 224;
 
 enum class DisplayTransform
 {
@@ -68,8 +70,10 @@ struct Options
     bool update_title = false;
     UINT sync_interval = 1;
     bool software_pace = true;
+    bool software_pace_explicit = false;
     int submit_lead_ms = 4;
     bool wait_frame_latency = false;
+    bool wait_frame_latency_explicit = false;
     bool cache_only = false;
     bool fullscreen = false;
     bool exclusive = false;
@@ -178,6 +182,10 @@ void ApplyDirectStorageDdsSizing(Options& options)
     options.ram_cache_window = 0;
     options.disk_bc6_cache = false;
     options.disk_bc6_cache_dir.clear();
+    if (!options.software_pace_explicit)
+        options.software_pace = false;
+    if (!options.wait_frame_latency_explicit)
+        options.wait_frame_latency = true;
 }
 
 std::wstring NormalizeStreamName(const std::wstring& raw)
@@ -460,10 +468,12 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--no-software-pace")
         {
             options.software_pace = false;
+            options.software_pace_explicit = true;
         }
         else if (arg == L"--software-pace")
         {
             options.software_pace = true;
+            options.software_pace_explicit = true;
         }
         else if (arg == L"--submit-lead-ms" && i + 1 < argc)
         {
@@ -472,6 +482,12 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--wait-frame-latency")
         {
             options.wait_frame_latency = true;
+            options.wait_frame_latency_explicit = true;
+        }
+        else if (arg == L"--no-wait-frame-latency")
+        {
+            options.wait_frame_latency = false;
+            options.wait_frame_latency_explicit = true;
         }
         else if (arg == L"--cache-only")
         {
@@ -509,7 +525,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
         else if (arg == L"--help" || arg == L"-h")
         {
             std::wcout
-                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--disk-bc6-cache [dir]] [--direct-storage-dds] [--no-title] [--present0] [--software-pace] [--submit-lead-ms N] [--wait-frame-latency] [--cache-only] [--dxgi-stats] [--debug-overlay] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N] [--producer-upload-interval N]\n"
+                << L"Usage: dwab_d3d12_stream_player [--folder path] [--stream Front] [--attach] [--fps 60] [--format bc6u|rgba16f] [--bc6u-quality fast|normal] [--display-transform linear|ocio13-srgb] [--present-log path] [--sidecar-trace-log path] [--prepare-workers N] [--chunk-threads N] [--run-frames N] [--warmup-ms N|-1 auto] [--active-window N|0 auto] [--prepare-ahead N|0 auto] [--vram-budget-percent N] [--ram-cache-window N] [--ram-cache-budget-percent N] [--disk-bc6-cache [dir]] [--direct-storage-dds] [--no-title] [--present0] [--software-pace] [--submit-lead-ms N] [--wait-frame-latency|--no-wait-frame-latency] [--cache-only] [--dxgi-stats] [--debug-overlay] [--fullscreen] [--exclusive] [--backbuffers N] [--frame-latency N] [--present-duration N] [--producer-runway N] [--producer-upload-interval N]\n"
                 << L"Keys: Space play/pause, D debug overlay, R rotate canvas, Left/Right step, Esc quit.\n";
             return false;
         }
@@ -1007,11 +1023,6 @@ public:
         {
             debug_overlay_upload_->Unmap(0, nullptr);
             debug_overlay_upload_mapped_ = nullptr;
-        }
-        if (debug_overlay_font_)
-        {
-            DeleteObject(debug_overlay_font_);
-            debug_overlay_font_ = nullptr;
         }
         debug_overlay_texture_.Reset();
         debug_overlay_upload_.Reset();
@@ -1630,24 +1641,127 @@ private:
         cpu.ptr += static_cast<SIZE_T>(dwab_stream::kMaxSlots) * srv_stride_;
         device_->CreateShaderResourceView(debug_overlay_texture_.Get(), &srv_desc, cpu);
 
-        debug_overlay_font_ = CreateFontW(
-            -18,
-            0,
-            0,
-            0,
-            FW_SEMIBOLD,
-            FALSE,
-            FALSE,
-            FALSE,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FIXED_PITCH | FF_MODERN,
-            L"Cascadia Mono");
-
         RenderDebugOverlayBitmap();
         return true;
+    }
+
+    static const uint8_t* DebugGlyph(wchar_t c)
+    {
+        c = static_cast<wchar_t>(std::towupper(c));
+        static constexpr uint8_t space[7] { 0, 0, 0, 0, 0, 0, 0 };
+        static constexpr uint8_t zero[7]  { 0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e };
+        static constexpr uint8_t one[7]   { 0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e };
+        static constexpr uint8_t two[7]   { 0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f };
+        static constexpr uint8_t three[7] { 0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e };
+        static constexpr uint8_t four[7]  { 0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02 };
+        static constexpr uint8_t five[7]  { 0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e };
+        static constexpr uint8_t six[7]   { 0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e };
+        static constexpr uint8_t seven[7] { 0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08 };
+        static constexpr uint8_t eight[7] { 0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e };
+        static constexpr uint8_t nine[7]  { 0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c };
+        static constexpr uint8_t a[7]     { 0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11 };
+        static constexpr uint8_t b[7]     { 0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e };
+        static constexpr uint8_t c_[7]    { 0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e };
+        static constexpr uint8_t d[7]     { 0x1e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1e };
+        static constexpr uint8_t e[7]     { 0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f };
+        static constexpr uint8_t f[7]     { 0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10 };
+        static constexpr uint8_t g[7]     { 0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0e };
+        static constexpr uint8_t h[7]     { 0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11 };
+        static constexpr uint8_t i[7]     { 0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e };
+        static constexpr uint8_t j[7]     { 0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x0e };
+        static constexpr uint8_t k[7]     { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 };
+        static constexpr uint8_t l[7]     { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f };
+        static constexpr uint8_t m[7]     { 0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11 };
+        static constexpr uint8_t n[7]     { 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11 };
+        static constexpr uint8_t o[7]     { 0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e };
+        static constexpr uint8_t p[7]     { 0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10 };
+        static constexpr uint8_t q[7]     { 0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d };
+        static constexpr uint8_t r[7]     { 0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11 };
+        static constexpr uint8_t s[7]     { 0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e };
+        static constexpr uint8_t t[7]     { 0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04 };
+        static constexpr uint8_t u[7]     { 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e };
+        static constexpr uint8_t v[7]     { 0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04 };
+        static constexpr uint8_t w[7]     { 0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0a };
+        static constexpr uint8_t x[7]     { 0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11 };
+        static constexpr uint8_t y[7]     { 0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04 };
+        static constexpr uint8_t z[7]     { 0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f };
+        static constexpr uint8_t dot[7]   { 0, 0, 0, 0, 0, 0x0c, 0x0c };
+        static constexpr uint8_t slash[7] { 0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10 };
+        static constexpr uint8_t colon[7] { 0, 0x0c, 0x0c, 0, 0x0c, 0x0c, 0 };
+        static constexpr uint8_t dash[7]  { 0, 0, 0, 0x1f, 0, 0, 0 };
+
+        switch (c)
+        {
+        case L'0': return zero;  case L'1': return one;   case L'2': return two;
+        case L'3': return three; case L'4': return four;  case L'5': return five;
+        case L'6': return six;   case L'7': return seven; case L'8': return eight;
+        case L'9': return nine;  case L'A': return a;     case L'B': return b;
+        case L'C': return c_;    case L'D': return d;     case L'E': return e;
+        case L'F': return f;     case L'G': return g;     case L'H': return h;
+        case L'I': return i;     case L'J': return j;     case L'K': return k;
+        case L'L': return l;     case L'M': return m;     case L'N': return n;
+        case L'O': return o;     case L'P': return p;     case L'Q': return q;
+        case L'R': return r;     case L'S': return s;     case L'T': return t;
+        case L'U': return u;     case L'V': return v;     case L'W': return w;
+        case L'X': return x;     case L'Y': return y;     case L'Z': return z;
+        case L'.': return dot;   case L'/': return slash; case L':': return colon;
+        case L'-': return dash;
+        default: return space;
+        }
+    }
+
+    void PutOverlayPixel(int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    {
+        if (!debug_overlay_upload_mapped_ ||
+            x < 0 || y < 0 ||
+            x >= static_cast<int>(kDebugOverlayTextureWidth) ||
+            y >= static_cast<int>(kDebugOverlayTextureHeight))
+        {
+            return;
+        }
+        uint8_t* dst = debug_overlay_upload_mapped_ + static_cast<size_t>(y) * debug_overlay_upload_pitch_ + static_cast<size_t>(x) * 4u;
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        dst[3] = a;
+    }
+
+    void DrawOverlayGlyph(int x, int y, wchar_t c, int scale, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    {
+        const uint8_t* glyph = DebugGlyph(c);
+        for (int row = 0; row < 7; ++row)
+        {
+            for (int col = 0; col < 5; ++col)
+            {
+                if ((glyph[row] & (1u << (4 - col))) == 0)
+                    continue;
+                for (int yy = 0; yy < scale; ++yy)
+                {
+                    for (int xx = 0; xx < scale; ++xx)
+                        PutOverlayPixel(x + col * scale + xx, y + row * scale + yy, r, g, b, a);
+                }
+            }
+        }
+    }
+
+    void DrawOverlayText(int x, int y, const std::wstring& text, int scale, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
+    {
+        const int origin_x = x;
+        const int advance = 6 * scale;
+        const int line_height = 9 * scale;
+        for (wchar_t c : text)
+        {
+            if (c == L'\r')
+                continue;
+            if (c == L'\n')
+            {
+                x = origin_x;
+                y += line_height;
+                continue;
+            }
+            DrawOverlayGlyph(x, y, c, scale, r, g, b, a);
+            x += advance;
+        }
     }
 
     void RenderDebugOverlayBitmap()
@@ -1655,75 +1769,34 @@ private:
         if (!debug_overlay_upload_mapped_)
             return;
 
-        BITMAPINFO info {};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = static_cast<LONG>(kDebugOverlayTextureWidth);
-        info.bmiHeader.biHeight = -static_cast<LONG>(kDebugOverlayTextureHeight);
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-
-        void* dib_bits = nullptr;
-        HDC screen_dc = GetDC(nullptr);
-        HBITMAP dib = CreateDIBSection(screen_dc, &info, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
-        HDC dc = dib ? CreateCompatibleDC(screen_dc) : nullptr;
-        if (screen_dc)
-            ReleaseDC(nullptr, screen_dc);
-        if (!dib || !dc || !dib_bits)
-        {
-            if (dc)
-                DeleteDC(dc);
-            if (dib)
-                DeleteObject(dib);
-            return;
-        }
-
-        HGDIOBJ old_bitmap = SelectObject(dc, dib);
-        RECT rc { 0, 0, static_cast<LONG>(kDebugOverlayTextureWidth), static_cast<LONG>(kDebugOverlayTextureHeight) };
-        HBRUSH background = CreateSolidBrush(RGB(8, 10, 12));
-        FillRect(dc, &rc, background);
-        DeleteObject(background);
-
-        HBRUSH border = CreateSolidBrush(RGB(83, 105, 120));
-        FrameRect(dc, &rc, border);
-        DeleteObject(border);
-
-        SetBkMode(dc, TRANSPARENT);
-        HGDIOBJ font = debug_overlay_font_
-            ? reinterpret_cast<HGDIOBJ>(debug_overlay_font_)
-            : GetStockObject(ANSI_FIXED_FONT);
-        HGDIOBJ old_font = SelectObject(dc, font);
-        RECT title_rc { 16, 12, static_cast<LONG>(kDebugOverlayTextureWidth - 16), 38 };
-        SetTextColor(dc, RGB(130, 218, 255));
-        DrawTextW(dc, L"DWAB DEBUG", -1, &title_rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-
-        RECT text_rc { 16, 44, static_cast<LONG>(kDebugOverlayTextureWidth - 16), static_cast<LONG>(kDebugOverlayTextureHeight - 12) };
-        SetTextColor(dc, RGB(235, 244, 249));
-        DrawTextW(dc, debug_overlay_text_.c_str(), -1, &text_rc, DT_LEFT | DT_TOP | DT_NOPREFIX);
-
-        SelectObject(dc, old_font);
-        SelectObject(dc, old_bitmap);
-
-        const uint8_t* src_base = static_cast<const uint8_t*>(dib_bits);
+        const uint8_t panel_r = 8;
+        const uint8_t panel_g = 10;
+        const uint8_t panel_b = 12;
         for (uint32_t y = 0; y < kDebugOverlayTextureHeight; ++y)
         {
             uint8_t* dst = debug_overlay_upload_mapped_ + static_cast<size_t>(y) * debug_overlay_upload_pitch_;
-            const uint8_t* src = src_base + static_cast<size_t>(y) * kDebugOverlayTextureWidth * 4u;
             for (uint32_t x = 0; x < kDebugOverlayTextureWidth; ++x)
             {
-                const uint8_t b = src[x * 4u + 0u];
-                const uint8_t g = src[x * 4u + 1u];
-                const uint8_t r = src[x * 4u + 2u];
-                const bool is_panel = r <= 12 && g <= 14 && b <= 16;
-                dst[x * 4u + 0u] = r;
-                dst[x * 4u + 1u] = g;
-                dst[x * 4u + 2u] = b;
-                dst[x * 4u + 3u] = is_panel ? 215u : 255u;
+                dst[x * 4u + 0u] = panel_r;
+                dst[x * 4u + 1u] = panel_g;
+                dst[x * 4u + 2u] = panel_b;
+                dst[x * 4u + 3u] = 215u;
             }
         }
 
-        DeleteDC(dc);
-        DeleteObject(dib);
+        for (uint32_t x = 0; x < kDebugOverlayTextureWidth; ++x)
+        {
+            PutOverlayPixel(static_cast<int>(x), 0, 83, 105, 120, 255);
+            PutOverlayPixel(static_cast<int>(x), static_cast<int>(kDebugOverlayTextureHeight - 1), 83, 105, 120, 255);
+        }
+        for (uint32_t y = 0; y < kDebugOverlayTextureHeight; ++y)
+        {
+            PutOverlayPixel(0, static_cast<int>(y), 83, 105, 120, 255);
+            PutOverlayPixel(static_cast<int>(kDebugOverlayTextureWidth - 1), static_cast<int>(y), 83, 105, 120, 255);
+        }
+
+        DrawOverlayText(16, 12, L"DWAB DEBUG", 2, 130, 218, 255, 255);
+        DrawOverlayText(16, 44, debug_overlay_text_, 2, 235, 244, 249, 255);
         debug_overlay_dirty_ = true;
     }
 
@@ -2207,7 +2280,6 @@ float4 main(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
     bool collect_dxgi_stats_ = false;
     bool debug_overlay_enabled_ = false;
     bool debug_overlay_dirty_ = false;
-    HFONT debug_overlay_font_ = nullptr;
     int canvas_rotation_quarters_ = 0;
     DisplayTransform display_transform_ = DisplayTransform::Linear;
     uint64_t frame_fence_values_[kMaxBackBufferCount] {};
@@ -2224,6 +2296,8 @@ struct PresentSample
     double present_ms = 0.0;
     double frame_ms = 0.0;
     uint32_t visual_drop = 0;
+    uint32_t cadence_jitter = 0;
+    uint32_t sequence_drop = 0;
     uint32_t hard_drop = 0;
     uint32_t miss = 0;
     uint32_t resident = 0;
@@ -2260,6 +2334,7 @@ struct PresentStats
     uint64_t visual_drop_frames = 0;
     uint64_t hard_drop_frames = 0;
     uint64_t jitter_frames = 0;
+    uint64_t sequence_drop_frames = 0;
     uint64_t display_drop_frames = 0;
     uint64_t display_stat_frames = 0;
     uint64_t missed_frames = 0;
@@ -2269,6 +2344,8 @@ struct PresentStats
     double max_frame_ms = 0.0;
     double last_present_ms = 0.0;
     bool have_media_stats = false;
+    bool have_sequence_frame = false;
+    int last_sequence_frame = -1;
     uint32_t last_media_present_count = 0;
     uint32_t last_media_present_refresh_count = 0;
     uint32_t last_media_sync_refresh_count = 0;
@@ -2283,6 +2360,7 @@ struct PresentStats
         visual_drop_frames = 0;
         hard_drop_frames = 0;
         jitter_frames = 0;
+        sequence_drop_frames = 0;
         display_drop_frames = 0;
         display_stat_frames = 0;
         missed_frames = 0;
@@ -2292,6 +2370,8 @@ struct PresentStats
         max_frame_ms = 0.0;
         last_present_ms = 0.0;
         have_media_stats = false;
+        have_sequence_frame = false;
+        last_sequence_frame = -1;
         last_media_present_count = 0;
         last_media_present_refresh_count = 0;
         last_media_sync_refresh_count = 0;
@@ -2303,6 +2383,20 @@ struct PresentStats
     void ResetClock()
     {
         QueryPerformanceCounter(&last_frame);
+    }
+
+    void ResetDisplayStatsBaseline()
+    {
+        have_media_stats = false;
+        last_media_present_count = 0;
+        last_media_present_refresh_count = 0;
+        last_media_sync_refresh_count = 0;
+    }
+
+    void ResetSequenceBaseline()
+    {
+        have_sequence_frame = false;
+        last_sequence_frame = -1;
     }
 
     double TicksToMs(int64_t ticks) const
@@ -2323,14 +2417,17 @@ struct PresentStats
         double render_ms,
         bool held = false,
         RenderBreakdown breakdown = {},
-        double service_ms = 0.0)
+        double service_ms = 0.0,
+        bool sequence_check = false,
+        int total_frames = 0)
     {
         LARGE_INTEGER now {};
         QueryPerformanceCounter(&now);
         const double frame_ms = TicksToMs(now.QuadPart - last_frame.QuadPart);
         last_frame = now;
-        const bool visual_drop = held || std::abs(frame_ms - target_ms) > 0.75;
+        const bool cadence_jitter = held || std::abs(frame_ms - target_ms) > 0.75;
         const bool hard_drop = held || frame_ms > target_ms * 1.5;
+        const bool visible_timing_drop = held || frame_ms > target_ms + 3.0;
         bool display_drop = false;
         uint32_t media_refresh_delta = 0;
         if (presented && breakdown.media_stats_valid)
@@ -2347,16 +2444,34 @@ struct PresentStats
             last_media_present_refresh_count = breakdown.media_present_refresh_count;
             last_media_sync_refresh_count = breakdown.media_sync_refresh_count;
         }
+        bool sequence_drop = false;
+        if (presented && sequence_check && total_frames > 1)
+        {
+            if (have_sequence_frame)
+            {
+                const int expected_frame = (last_sequence_frame + 1) % total_frames;
+                sequence_drop = frame != expected_frame;
+            }
+            have_sequence_frame = true;
+            last_sequence_frame = frame;
+        }
+        else if (!sequence_check)
+        {
+            ResetSequenceBaseline();
+        }
+
+        const bool visual_drop = !presented || held || hard_drop || visible_timing_drop || display_drop || sequence_drop;
         if (presented)
         {
             ++frames;
             last_present_ms = present_ms;
             max_frame_ms = std::max(max_frame_ms, frame_ms);
             if (visual_drop)
-            {
                 ++visual_drop_frames;
+            if (cadence_jitter)
                 ++jitter_frames;
-            }
+            if (sequence_drop)
+                ++sequence_drop_frames;
             if (hard_drop)
             {
                 ++hard_drop_frames;
@@ -2384,6 +2499,8 @@ struct PresentStats
                 present_ms,
                 frame_ms,
                 visual_drop ? 1u : 0u,
+                cadence_jitter ? 1u : 0u,
+                sequence_drop ? 1u : 0u,
                 hard_drop ? 1u : 0u,
                 presented ? 0u : 1u,
                 stream ? static_cast<uint32_t>(std::max<int32_t>(0, stream->resident_count)) : 0u,
@@ -2431,6 +2548,10 @@ struct App
     int current_frame = 0;
     bool playing = true;
     bool quit = false;
+    std::atomic<bool> simple_control_running { false };
+    std::thread simple_control_thread;
+    std::atomic<int> producer_anchor_frame { 0 };
+    std::mutex cache_mutex;
     int misses = 0;
     int underruns = 0;
     std::vector<int> frame_to_slot;
@@ -2471,14 +2592,29 @@ std::wstring BuildDebugOverlayText()
     if (!g_app)
         return {};
 
-    g_app->debug_video_memory = g_app->renderer.QueryVideoMemory();
+    if (!g_app->playing || !g_app->debug_video_memory.valid)
+        g_app->debug_video_memory = g_app->renderer.QueryVideoMemory();
     const int total_frames = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
 
     std::wstringstream ss;
     ss << L"FRAME  " << g_app->current_frame << L" / " << (total_frames - 1) << L"\n";
     ss << std::fixed << std::setprecision(1)
        << L"FPS    " << g_app->present_stats.measured_fps << L"\n";
-    ss << L"VDROP  " << g_app->present_stats.visual_drop_frames << L"\n";
+    ss << L"VDROP  " << g_app->present_stats.visual_drop_frames
+       << L"   SEQ " << g_app->present_stats.sequence_drop_frames << L"\n";
+    ss << L"JIT    " << g_app->present_stats.jitter_frames
+       << L"   HARD " << g_app->present_stats.hard_drop_frames << L"\n";
+    ss << L"DDROP  ";
+    if (g_app->present_stats.display_stat_frames > 1)
+    {
+        ss << g_app->present_stats.display_drop_frames
+           << L"   DST " << g_app->present_stats.display_stat_frames << L"\n";
+    }
+    else
+    {
+        ss << L"n/a"
+           << L"   DST " << g_app->present_stats.display_stat_frames << L"\n";
+    }
     ss << L"ROT    " << (g_app->canvas_rotation_quarters * 90) << L" deg\n";
     ss << L"VRAM   ";
     if (g_app->debug_video_memory.valid)
@@ -2514,6 +2650,8 @@ void ToggleDebugOverlay(HWND parent)
         return;
 
     g_app->debug_overlay_visible = !g_app->debug_overlay_visible;
+    g_app->present_stats.ResetDisplayStatsBaseline();
+    g_app->renderer.SetCollectDxgiStats(g_app->options.dxgi_stats);
     g_app->renderer.SetDebugOverlayEnabled(g_app->debug_overlay_visible);
     if (g_app->debug_overlay_visible)
         UpdateDebugOverlay(true);
@@ -2523,6 +2661,7 @@ void ResetPlaybackClock(App& app)
 {
     app.play_clock_valid = false;
     app.play_clock_tick = 1;
+    app.present_stats.ResetSequenceBaseline();
 }
 
 void EnsurePlaybackClock(App& app)
@@ -2631,7 +2770,7 @@ void RebuildFrameSlotCache()
     }
 }
 
-int CachedReadySlot(int frame)
+int CachedReadySlotUnlocked(int frame)
 {
     if (!g_app)
         return -1;
@@ -2649,17 +2788,26 @@ int CachedReadySlot(int frame)
     return slot_index;
 }
 
+int CachedReadySlot(int frame)
+{
+    if (!g_app)
+        return -1;
+    std::lock_guard<std::mutex> lock(g_app->cache_mutex);
+    return CachedReadySlotUnlocked(frame);
+}
+
 int CountCachedReadyRunway(int start_frame, int max_count)
 {
     if (!g_app || max_count <= 0)
         return 0;
 
+    std::lock_guard<std::mutex> lock(g_app->cache_mutex);
     const int total = std::max<int>(1, static_cast<int>(g_app->frame_to_slot.size()));
     int count = 0;
     for (; count < max_count; ++count)
     {
         const int frame = WrapFrame(start_frame + count, total);
-        if (CachedReadySlot(frame) < 0)
+        if (CachedReadySlotUnlocked(frame) < 0)
             break;
     }
     return count;
@@ -2695,6 +2843,7 @@ void CacheLiveSlot(int slot_index, const dwab_stream::SlotState& slot)
 {
     if (!g_app || slot_index < 0)
         return;
+    std::lock_guard<std::mutex> lock(g_app->cache_mutex);
     const int total = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
     if (g_app->frame_to_slot.size() != static_cast<size_t>(total))
     {
@@ -2772,8 +2921,11 @@ bool RefreshSnapshotAndCache(int timeout_ms)
 {
     if (!g_app || !g_app->stream.shared)
         return false;
-    if (!ReadStableSnapshot(g_app->stream.shared, g_app->snapshot, timeout_ms))
+    dwab_stream::SharedState snapshot {};
+    if (!ReadStableSnapshot(g_app->stream.shared, snapshot, timeout_ms))
         return false;
+    std::lock_guard<std::mutex> lock(g_app->cache_mutex);
+    g_app->snapshot = snapshot;
     RebuildFrameSlotCache();
     return true;
 }
@@ -2830,6 +2982,64 @@ void ServiceProducerAfterPresent(bool frame_was_ready, int producer_frame)
     RefreshSnapshotAndCache(0);
 }
 
+void SimpleProducerControlLoop(App* app)
+{
+    if (!app)
+        return;
+
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    uint64_t upload_tick = 0;
+    auto next_cache_refresh = std::chrono::steady_clock::now();
+    while (app->simple_control_running.load(std::memory_order_acquire))
+    {
+        if (!app->stream.shared)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_cache_refresh)
+        {
+            RefreshSnapshotAndCache(0);
+            next_cache_refresh = now + std::chrono::milliseconds(8);
+        }
+
+        int total = 1;
+        {
+            std::lock_guard<std::mutex> lock(app->cache_mutex);
+            total = std::max<int>(1, static_cast<int>(app->snapshot.frame_count));
+        }
+        const int anchor = WrapFrame(app->producer_anchor_frame.load(std::memory_order_relaxed), total);
+        const int request_frame = WrapFrame(anchor + 1, total);
+        RequestFrame(*app->stream.shared, request_frame);
+        SetProducerPaused(*app->stream.shared, false);
+
+        ++upload_tick;
+        const int interval = std::max(1, app->options.producer_upload_interval);
+        if ((upload_tick % static_cast<uint64_t>(interval)) == 0)
+            PermitProducerUploads(*app->stream.shared, 2u, 4u);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void StartSimpleProducerControl(App& app)
+{
+    if (app.simple_control_running.load(std::memory_order_acquire))
+        return;
+    app.producer_anchor_frame.store(app.current_frame, std::memory_order_relaxed);
+    app.simple_control_running.store(true, std::memory_order_release);
+    app.simple_control_thread = std::thread(SimpleProducerControlLoop, &app);
+}
+
+void StopSimpleProducerControl(App& app)
+{
+    app.simple_control_running.store(false, std::memory_order_release);
+    if (app.simple_control_thread.joinable())
+        app.simple_control_thread.join();
+}
+
 int PrebindSharedTextureSlots()
 {
     if (!g_app || !g_app->stream.shared)
@@ -2868,6 +3078,40 @@ void ProtectSlotForPlayback(int slot)
     MemoryBarrier();
 }
 
+bool ProtectAndValidateSlotForPlayback(int& slot, int frame, dwab_stream::SlotState& out_slot)
+{
+    if (!g_app || !g_app->stream.shared || slot < 0)
+        return false;
+
+    ProtectSlotForPlayback(slot);
+    if (g_app->options.direct_storage_dds &&
+        g_app->snapshot.texture_format == static_cast<uint32_t>(dwab_stream::TextureFormat::Bc6u))
+    {
+        (void)frame;
+        (void)out_slot;
+        return true;
+    }
+
+    if (ReadLiveReadySlot(slot, frame, out_slot))
+    {
+        CacheLiveSlot(slot, out_slot);
+        return true;
+    }
+
+    RefreshSnapshotAndCache(0);
+    const int refreshed_slot = CachedReadySlot(frame);
+    if (refreshed_slot < 0)
+        return false;
+
+    slot = refreshed_slot;
+    ProtectSlotForPlayback(slot);
+    if (!ReadLiveReadySlot(slot, frame, out_slot))
+        return false;
+
+    CacheLiveSlot(slot, out_slot);
+    return true;
+}
+
 bool RenderCachedFrameSlot(int frame, int slot, bool held = false, double lookup_ms = 0.0)
 {
     if (!g_app || !g_app->stream.shared)
@@ -2886,14 +3130,35 @@ bool RenderCachedFrameSlot(int frame, int slot, bool held = false, double lookup
     std::wstring error;
     double present_ms = 0.0;
     RenderBreakdown breakdown {};
+    dwab_stream::SlotState live_slot {};
+    if (!ProtectAndValidateSlotForPlayback(slot, frame, live_slot))
+    {
+        ++g_app->misses;
+        QueryPerformanceCounter(&render_finished);
+        const double render_ms = g_app->present_stats.TicksToMs(render_finished.QuadPart - render_started.QuadPart);
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held, breakdown, g_app->last_service_ms);
+        return false;
+    }
     const uint32_t render_slot = static_cast<uint32_t>(slot);
-    ProtectSlotForPlayback(slot);
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t visible_width = 0;
+    uint32_t visible_height = 0;
+    int total_frames = 1;
+    {
+        std::lock_guard<std::mutex> lock(g_app->cache_mutex);
+        width = g_app->snapshot.width;
+        height = g_app->snapshot.height;
+        visible_width = VisibleWidth(g_app->snapshot);
+        visible_height = VisibleHeight(g_app->snapshot);
+        total_frames = std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count));
+    }
     const bool render_ok = g_app->renderer.RenderCachedSlot(
         render_slot,
-        g_app->snapshot.width,
-        g_app->snapshot.height,
-        VisibleWidth(g_app->snapshot),
-        VisibleHeight(g_app->snapshot),
+        width,
+        height,
+        visible_width,
+        visible_height,
         g_app->options.sync_interval,
         present_ms,
         &breakdown,
@@ -2915,7 +3180,20 @@ bool RenderCachedFrameSlot(int frame, int slot, bool held = false, double lookup
         g_app->stream.shared->slot_present_fence_values[render_slot] = breakdown.signal_value;
         MemoryBarrier();
     }
-    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held, breakdown, g_app->last_service_ms);
+    g_app->present_stats.Record(
+        frame,
+        true,
+        present_ms,
+        1000.0 / static_cast<double>(std::max(1, g_app->options.fps)),
+        g_app->stream.shared,
+        g_app->last_wait_latency_ms,
+        lookup_ms,
+        render_ms,
+        held,
+        breakdown,
+        g_app->last_service_ms,
+        g_app->playing && !held,
+        total_frames);
     return true;
 }
 
@@ -2958,7 +3236,15 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
     std::wstring error;
     double present_ms = 0.0;
     RenderBreakdown breakdown {};
-    ProtectSlotForPlayback(slot);
+    if (!ProtectAndValidateSlotForPlayback(slot, frame, slot_state))
+    {
+        ++g_app->misses;
+        LARGE_INTEGER miss_time {};
+        QueryPerformanceCounter(&miss_time);
+        const double lookup_ms = g_app->present_stats.TicksToMs(miss_time.QuadPart - lookup_started.QuadPart);
+        g_app->present_stats.Record(frame, false, 0.0, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, 0.0, held, {}, g_app->last_service_ms);
+        return false;
+    }
     QueryPerformanceCounter(&render_started);
     const uint32_t render_slot = static_cast<uint32_t>(slot);
     bool render_ok = false;
@@ -3009,7 +3295,20 @@ bool RenderFrame(int frame, bool update_stream_request = true, bool held = false
         g_app->stream.shared->slot_present_fence_values[static_cast<uint32_t>(slot)] = breakdown.signal_value;
         MemoryBarrier();
     }
-    g_app->present_stats.Record(frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), g_app->stream.shared, g_app->last_wait_latency_ms, lookup_ms, render_ms, held, breakdown, g_app->last_service_ms);
+    g_app->present_stats.Record(
+        frame,
+        true,
+        present_ms,
+        1000.0 / static_cast<double>(std::max(1, g_app->options.fps)),
+        g_app->stream.shared,
+        g_app->last_wait_latency_ms,
+        lookup_ms,
+        render_ms,
+        held,
+        breakdown,
+        g_app->last_service_ms,
+        g_app->playing && !held,
+        std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count)));
     return true;
 }
 
@@ -3095,7 +3394,20 @@ bool RenderCacheOnlyFrame(size_t cache_index, bool held = false)
         g_app->stream.shared->slot_present_fence_values[static_cast<uint32_t>(cached.slot)] = breakdown.signal_value;
         MemoryBarrier();
     }
-    g_app->present_stats.Record(cached.frame, true, present_ms, 1000.0 / static_cast<double>(std::max(1, g_app->options.fps)), &g_app->snapshot, 0.0, 0.0, render_ms, held, breakdown);
+    g_app->present_stats.Record(
+        cached.frame,
+        true,
+        present_ms,
+        1000.0 / static_cast<double>(std::max(1, g_app->options.fps)),
+        &g_app->snapshot,
+        0.0,
+        0.0,
+        render_ms,
+        held,
+        breakdown,
+        0.0,
+        g_app->playing && !held,
+        std::max<int>(1, static_cast<int>(g_app->snapshot.frame_count)));
     return true;
 }
 
@@ -3121,6 +3433,7 @@ void UpdateTitle(HWND hwnd)
           << L"  fps " << static_cast<int>(g_app->present_stats.measured_fps + 0.5)
           << L"  pdrops " << g_app->present_stats.slow_frames
           << L"  vdrops " << g_app->present_stats.visual_drop_frames
+          << L"  seq " << g_app->present_stats.sequence_drop_frames
           << L"  ddrops " << g_app->present_stats.display_drop_frames
           << L"  jitter " << g_app->present_stats.jitter_frames
           << L"  max " << static_cast<int>(g_app->present_stats.max_frame_ms + 0.5) << L"ms"
@@ -3141,7 +3454,7 @@ void WritePresentLog()
     std::ofstream log(g_app->options.present_log_path, std::ios::binary);
     if (!log)
         return;
-    log << "sample,frame,presentMs,frameMs,visualDrop,hardDrop,displayDrop,miss,held,resident,ramCached,ramLead,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,serviceMs,lookupMs,renderMs,bindMs,waitBackbufferMs,encodeMs,executeMs,signalMs,mediaValid,mediaPresentCount,mediaPresentRefreshCount,mediaSyncRefreshCount,mediaRefreshDelta\n";
+    log << "sample,frame,presentMs,frameMs,visualDrop,cadenceJitter,sequenceDrop,hardDrop,displayDrop,miss,held,resident,ramCached,ramLead,uploads,prepares,prepareMs,uploadMs,waitLatencyMs,serviceMs,lookupMs,renderMs,bindMs,waitBackbufferMs,encodeMs,executeMs,signalMs,mediaValid,mediaPresentCount,mediaPresentRefreshCount,mediaSyncRefreshCount,mediaRefreshDelta\n";
     for (size_t i = 0; i < g_app->present_stats.samples.size(); ++i)
     {
         const auto& sample = g_app->present_stats.samples[i];
@@ -3150,6 +3463,8 @@ void WritePresentLog()
             << sample.present_ms << ','
             << sample.frame_ms << ','
             << sample.visual_drop << ','
+            << sample.cadence_jitter << ','
+            << sample.sequence_drop << ','
             << sample.hard_drop << ','
             << sample.display_drop << ','
             << sample.miss << ','
@@ -3185,6 +3500,7 @@ void PrintPresentSummary()
     std::wcout << L"summary frames=" << g_app->present_stats.frames
                << L" pdrops=" << g_app->present_stats.slow_frames
                << L" vdrops=" << g_app->present_stats.visual_drop_frames
+               << L" seqdrops=" << g_app->present_stats.sequence_drop_frames
                << L" ddrops=" << g_app->present_stats.display_drop_frames
                << L" dstats=" << g_app->present_stats.display_stat_frames
                << L" hdrops=" << g_app->present_stats.hard_drop_frames
@@ -3423,9 +3739,9 @@ int wmain(int argc, wchar_t** argv)
         std::wcerr << error << L"\n";
         return 5;
     }
+    app.renderer.SetCollectDxgiStats(app.options.dxgi_stats);
     if (app.options.debug_overlay)
         ToggleDebugOverlay(hwnd);
-    app.renderer.SetCollectDxgiStats(app.options.dxgi_stats);
     app.renderer.SetBeforePresentCallback(nullptr, nullptr);
     const std::wstring present_fence_name = MakePresentFenceName();
     if (!app.renderer.SharePresentFence(present_fence_name, error))
@@ -3515,6 +3831,9 @@ int wmain(int argc, wchar_t** argv)
         SetProducerPaused(*app.stream.shared, ready_runway > app.options.producer_runway);
     }
     RenderCurrentFrame();
+    const bool simple_async_playback = direct_storage_dds_mode && !app.options.cache_only;
+    if (simple_async_playback)
+        StartSimpleProducerControl(app);
     app.present_stats.Initialize(!app.options.present_log_path.empty());
     next_title = std::chrono::steady_clock::now();
     auto next_snapshot = std::chrono::steady_clock::now();
@@ -3537,6 +3856,62 @@ int wmain(int argc, wchar_t** argv)
 
         if (app.playing)
         {
+            if (simple_async_playback)
+            {
+                if (app.options.wait_frame_latency && app.last_presented)
+                {
+                    LARGE_INTEGER wait_started {};
+                    LARGE_INTEGER wait_finished {};
+                    QueryPerformanceCounter(&wait_started);
+                    app.renderer.WaitForFrameLatency();
+                    QueryPerformanceCounter(&wait_finished);
+                    app.last_wait_latency_ms = app.present_stats.TicksToMs(wait_finished.QuadPart - wait_started.QuadPart);
+                }
+                else
+                {
+                    app.last_wait_latency_ms = 0.0;
+                }
+
+                int total = 1;
+                {
+                    std::lock_guard<std::mutex> lock(app.cache_mutex);
+                    total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
+                }
+                const int next_frame = WrapFrame(app.current_frame + 1, total);
+                int next_slot = CachedReadySlot(next_frame);
+                bool next_ready = next_slot >= 0;
+                if (!next_ready)
+                {
+                    RefreshSnapshotAndCache(0);
+                    next_slot = CachedReadySlot(next_frame);
+                    next_ready = next_slot >= 0;
+                }
+
+                const int frame_to_render = next_ready ? next_frame : app.current_frame;
+                int render_slot = next_ready ? next_slot : CachedReadySlot(app.current_frame);
+                if (render_slot < 0)
+                {
+                    RefreshSnapshotAndCache(0);
+                    render_slot = CachedReadySlot(frame_to_render);
+                }
+
+                app.last_service_ms = 0.0;
+                app.last_presented = RenderCachedFrameSlot(frame_to_render, render_slot, !next_ready, 0.0);
+                if (app.last_presented)
+                {
+                    app.producer_anchor_frame.store(frame_to_render, std::memory_order_relaxed);
+                    if (!next_ready)
+                        ++app.underruns;
+                }
+                else
+                {
+                    ++app.underruns;
+                    app.producer_anchor_frame.store(app.current_frame, std::memory_order_relaxed);
+                    Sleep(0);
+                }
+            }
+            else
+            {
             EnsurePlaybackClock(app);
             const auto next_present_time = PlaybackTickDeadline(app, frame_duration);
 
@@ -3567,7 +3942,7 @@ int wmain(int argc, wchar_t** argv)
                     app.last_wait_latency_ms = 0.0;
                 }
 
-                app.cache_only_index = PlaybackClockCacheIndex(app);
+                app.cache_only_index = (app.cache_only_index + 1) % app.cache_only_frames.size();
                 app.last_presented = RenderCacheOnlyFrame(app.cache_only_index);
                 if (!app.last_presented)
                 {
@@ -3577,10 +3952,39 @@ int wmain(int argc, wchar_t** argv)
                 AdvancePlaybackClock(app);
                 RephasePlaybackClockIfBehind(app, frame_duration, app.options.submit_lead_ms);
             }
+            else if (simple_async_playback)
+            {
+                app.last_wait_latency_ms = 0.0;
+                int total = 1;
+                {
+                    std::lock_guard<std::mutex> lock(app.cache_mutex);
+                    total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
+                }
+                const int next_frame = WrapFrame(app.current_frame + 1, total);
+                const int next_slot = CachedReadySlot(next_frame);
+                const bool next_ready = next_slot >= 0;
+                const int frame_to_render = next_ready ? next_frame : app.current_frame;
+                const int render_slot = next_ready ? next_slot : CachedReadySlot(app.current_frame);
+
+                app.last_presented = RenderCachedFrameSlot(frame_to_render, render_slot, !next_ready, 0.0);
+                if (next_ready && app.last_presented)
+                {
+                    app.producer_anchor_frame.store(next_frame, std::memory_order_relaxed);
+                    AdvancePlaybackClock(app);
+                }
+                else
+                {
+                    ++app.underruns;
+                    app.producer_anchor_frame.store(app.current_frame, std::memory_order_relaxed);
+                    DeferPlaybackClock(app, frame_duration);
+                    if (!app.last_presented)
+                        Sleep(0);
+                }
+            }
             else
             {
                 const int total = std::max<int>(1, static_cast<int>(app.snapshot.frame_count));
-                const int next_frame = PlaybackClockFrame(app, total);
+                const int next_frame = WrapFrame(app.current_frame + 1, total);
 
                 if (app.options.software_pace)
                 {
@@ -3646,6 +4050,7 @@ int wmain(int argc, wchar_t** argv)
                 else
                     DeferPlaybackClock(app, frame_duration);
             }
+            }
         }
         else
         {
@@ -3669,6 +4074,7 @@ int wmain(int argc, wchar_t** argv)
 
     PrintPresentSummary();
     WritePresentLog();
+    StopSimpleProducerControl(app);
     DestroyDebugOverlay();
     app.renderer.Shutdown();
     if (app.sidecar.process)

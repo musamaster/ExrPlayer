@@ -179,6 +179,12 @@ add_custom_command(TARGET dds_copy_bench POST_BUILD
     "$<TARGET_FILE_DIR:dds_copy_bench>/compress.hlsl"
 )
 
+add_executable(dds_vvvv_player
+  native_player/src/dds_vvvv_player.cpp
+  native_player/src/sequence_probe.cpp
+)
+configure_exr_player_target(dds_vvvv_player)
+
 add_executable(dwab_prepare_bench
   native_player/src/dwab_prepare_bench.cpp
   native_player/src/sequence_probe.cpp

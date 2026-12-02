@@ -1,13 +1,11 @@
 #pragma once
 
-#include "exr_loader.h"
+#include "decoded_frame.h"
 
 #include <cstddef>
 #include <filesystem>
 #include <string>
 #include <vector>
-
-struct ID3D11Texture2D;
 
 struct CudaDwabPreparedFrame
 {
@@ -81,14 +79,11 @@ bool ReconstructPreparedDwabFrameCudaInto(
     double& out_decode_ms,
     std::wstring& error);
 
+// The device pointer is owned by the decoder and reused by subsequent calls
+// on this thread. Copy or consume the pixels before calling again.
 bool ReconstructPreparedDwabFrameCudaDevice(
     const CudaDwabPreparedFrame& prepared,
     const void*& device_rgba_half,
     int& width,
     int& height,
-    std::wstring& error);
-
-bool ReconstructPreparedDwabFrameToD3D11Texture(
-    const CudaDwabPreparedFrame& prepared,
-    ID3D11Texture2D* texture,
     std::wstring& error);

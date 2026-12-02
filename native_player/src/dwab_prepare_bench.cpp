@@ -1,4 +1,4 @@
-#include "cuda_dwab_decoder.h"
+#include <exr_decoder/cuda_dwab_decoder.h>
 #include "sequence_probe.h"
 
 #include <algorithm>

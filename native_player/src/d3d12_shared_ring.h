@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cuda_dwab_decoder.h"
+#include <exr_decoder/cuda_dwab_decoder.h>
 
 #include <windows.h>
 #include <wrl/client.h>

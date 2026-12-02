@@ -54,3 +54,40 @@ bool CudaCopyRGBAHalfDeviceToD3D11Texture(
     error = L"CUDA interop is not enabled in this build.";
     return false;
 }
+
+bool ReconstructPreparedDwabFrameToD3D11Texture(
+    const CudaDwabPreparedFrame&,
+    ID3D11Texture2D*,
+    std::wstring& error)
+{
+    error = L"CUDA DWAB decoder is not enabled in this build.";
+    return false;
+}
+
+bool CudaCreateD3D12TextureInterop(
+    void*,
+    uint64_t,
+    int,
+    int,
+    CudaD3D12TextureInterop*& out_interop,
+    std::wstring& error)
+{
+    out_interop = nullptr;
+    error = L"CUDA interop is not enabled in this build.";
+    return false;
+}
+
+bool CudaCopyRGBAHalfDeviceToD3D12Texture(
+    CudaD3D12TextureInterop*,
+    const void*,
+    int,
+    int,
+    std::wstring& error)
+{
+    error = L"CUDA interop is not enabled in this build.";
+    return false;
+}
+
+void CudaDestroyD3D12TextureInterop(CudaD3D12TextureInterop*)
+{
+}

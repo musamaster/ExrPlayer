@@ -6,6 +6,7 @@
 #include <vector>
 
 struct CudaD3D12TextureInterop;
+struct CudaDwabPreparedFrame;
 
 void CudaLogMessage(const std::wstring& message);
 bool CudaSupportsInterop(std::wstring& error);
@@ -32,6 +33,11 @@ bool CudaCopyRGBAHalfDeviceToD3D11Texture(
     const void* device_rgba_half,
     int width,
     int height,
+    ID3D11Texture2D* texture,
+    std::wstring& error);
+
+bool ReconstructPreparedDwabFrameToD3D11Texture(
+    const CudaDwabPreparedFrame& prepared,
     ID3D11Texture2D* texture,
     std::wstring& error);
 

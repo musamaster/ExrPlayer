@@ -1,5 +1,7 @@
 #include "cuda_tonemap.h"
 
+#include <exr_decoder/cuda_dwab_decoder.h>
+
 #include <cuda_d3d11_interop.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -436,6 +438,32 @@ bool CudaTonemapRGBAHalfToD3D11Texture(
 
     if (!CheckCuda(rc, error, L"CUDA D3D11 upload failed")) return false;
     return true;
+}
+
+bool ReconstructPreparedDwabFrameToD3D11Texture(
+    const CudaDwabPreparedFrame& prepared,
+    ID3D11Texture2D* texture,
+    std::wstring& error)
+{
+    error.clear();
+    if (!texture)
+    {
+        error = L"Target D3D11 texture is null.";
+        return false;
+    }
+
+    const void* device_rgba_half = nullptr;
+    int width = 0;
+    int height = 0;
+    if (!ReconstructPreparedDwabFrameCudaDevice(prepared, device_rgba_half, width, height, error))
+        return false;
+
+    return CudaCopyRGBAHalfDeviceToD3D11Texture(
+        device_rgba_half,
+        width,
+        height,
+        texture,
+        error);
 }
 
 bool CudaCopyRGBAHalfDeviceToD3D11Texture(

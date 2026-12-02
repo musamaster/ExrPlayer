@@ -1,4 +1,4 @@
-#include "cuda_dwab_decoder.h"
+#include <exr_decoder/cuda_dwab_decoder.h>
 #include "d3d12_shared_ring.h"
 #include "dwab_stream_protocol.h"
 #include "dwab_stream_sizing.h"

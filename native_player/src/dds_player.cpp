@@ -237,7 +237,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
     }
     if (options.folder.empty())
     {
-        std::wcerr << L"Usage: dds_vvvv_player --folder path [--preload 2] [--workers 4] [--fps 60] [--display-transform linear|ocio13-srgb] [--debug-overlay] [--fullscreen] [--run-frames N]\n";
+        std::wcerr << L"Usage: dds_player --folder path [--preload 2] [--workers 4] [--fps 60] [--display-transform linear|ocio13-srgb] [--debug-overlay] [--fullscreen] [--run-frames N]\n";
         return false;
     }
     return true;
@@ -1035,7 +1035,7 @@ HWND CreatePlayerWindow(HINSTANCE instance, int width, int height, bool fullscre
     WNDCLASSW wc {};
     wc.lpfnWndProc = WndProc;
     wc.hInstance = instance;
-    wc.lpszClassName = L"DDS_VVVV_PARITY_PLAYER";
+    wc.lpszClassName = L"EXRPLAYER_DDS";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
 
@@ -1050,7 +1050,7 @@ HWND CreatePlayerWindow(HINSTANCE instance, int width, int height, bool fullscre
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
-        no_title ? L"" : L"DDS VVVV Parity Player",
+        no_title ? L"" : L"DDS Player",
         style,
         x,
         y,
@@ -1110,7 +1110,7 @@ int wmain(int argc, wchar_t** argv)
     const int total_frames = static_cast<int>(probe.files.size());
     const int width = probe.first_frame.display_width > 0 ? probe.first_frame.display_width : probe.first_frame.width;
     const int height = probe.first_frame.display_height > 0 ? probe.first_frame.display_height : probe.first_frame.height;
-    std::wcout << L"vvvv parity player frames=" << total_frames
+    std::wcout << L"DDS player frames=" << total_frames
                << L" size=" << width << L"x" << height
                << L" preload=" << options.preload
                << L" workers=" << options.workers
@@ -1284,7 +1284,7 @@ int wmain(int argc, wchar_t** argv)
                 wchar_t title[256] {};
                 swprintf_s(
                     title,
-                    L"DDS VVVV Parity frame=%d fps=%.1f presented=%d held=%d misses=%d seqdrops=%d slow20=%d maxMs=%.3f view=%s",
+                    L"DDS Player frame=%d fps=%.1f presented=%d held=%d misses=%d seqdrops=%d slow20=%d maxMs=%.3f view=%s",
                     current_frame,
                     displayed_fps,
                     stats.presented,

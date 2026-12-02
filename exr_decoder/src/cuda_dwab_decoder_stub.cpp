@@ -1,4 +1,4 @@
-#include "cuda_dwab_decoder.h"
+#include <exr_decoder/cuda_dwab_decoder.h>
 
 CudaDwabPreparedFrame::~CudaDwabPreparedFrame() = default;
 CudaDwabPreparedFrame::CudaDwabPreparedFrame(CudaDwabPreparedFrame&&) noexcept = default;
@@ -51,15 +51,6 @@ bool ReconstructPreparedDwabFrameCudaDevice(
     const void*&,
     int&,
     int&,
-    std::wstring& error)
-{
-    error = L"CUDA DWAB decoder is not enabled in this build.";
-    return false;
-}
-
-bool ReconstructPreparedDwabFrameToD3D11Texture(
-    const CudaDwabPreparedFrame&,
-    ID3D11Texture2D*,
     std::wstring& error)
 {
     error = L"CUDA DWAB decoder is not enabled in this build.";

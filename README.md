@@ -23,14 +23,14 @@ vcpkg install --triplet x64-windows
 cmake -S . -B build_dds -G "Visual Studio 17 2022" -A x64 `
   -DCMAKE_PREFIX_PATH="$PWD/vcpkg_installed/x64-windows" `
   -DEXR_PLAYER_ENABLE_CUDA=OFF
-cmake --build build_dds --config Release --target dds_vvvv_player
+cmake --build build_dds --config Release --target dds_player
 ```
 
 The player loads BC6U (`DXGI_FORMAT_BC6H_UF16`) DDS sequences into D3D11 textures
 and presents with vsync. Use a folder containing a sequence of your own frames.
 
 ```powershell
-& ".\build_dds\Release\dds_vvvv_player.exe" --folder "D:\Sequences\DDS" --preload 16 --workers 8 --no-title
+& ".\build_dds\Release\dds_player.exe" --folder "D:\Sequences\DDS" --preload 16 --workers 8 --no-title
 ```
 
 Press `D` to toggle the debug overlay or pass `--debug-overlay` to open it at
@@ -41,6 +41,10 @@ With OpenColorIO available, press `O` to toggle the transform or start with
 `--display-transform ocio13-srgb`.
 
 ### D3D12 EXR and DirectStorage tools
+
+The CUDA DWAB decoder builds independently from [`exr_decoder/`](exr_decoder/README.md).
+For CUDA builds that use an external OpenEXR installation, see the module's
+`EXR_DECODER_OPENEXR_SOURCE_DIR` setting.
 
 For the optional DirectStorage path, obtain
 [Microsoft DirectStorage SDK 1.3.0](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.3.0)

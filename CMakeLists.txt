@@ -11,6 +11,7 @@ set(EXR_PLAYER_DEPS_ROOT "${CMAKE_SOURCE_DIR}" CACHE PATH "Repository/dependency
 set(EXR_PLAYER_UE_ENGINE_ROOT "C:/Program Files/Epic Games/UE_5.7/Engine" CACHE PATH "Unreal Engine root used for bundled OpenColorIO SDK")
 set(EXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR "${CMAKE_SOURCE_DIR}/native_player/third_party/DirectStorage/package/native" CACHE PATH "DirectStorage native SDK folder")
 
+set(EXR_PLAYER_HAS_CUDA OFF)
 if(EXR_PLAYER_ENABLE_CUDA)
   include(CheckLanguage)
   check_language(CUDA)
@@ -23,7 +24,16 @@ endif()
 
 find_package(OpenEXR CONFIG REQUIRED)
 
-set(EXR_PLAYER_VCPKG_LIB_DIR "${EXR_PLAYER_DEPS_ROOT}/vcpkg_installed/x64-windows/lib")
+if(EXR_PLAYER_HAS_CUDA AND NOT EXR_DECODER_OPENEXR_SOURCE_DIR)
+  file(GLOB exr_player_openexr_sources LIST_DIRECTORIES true
+    "${EXR_PLAYER_DEPS_ROOT}/vcpkg_installed/vcpkg/blds/openexr/src/v${OpenEXR_VERSION}-*.clean")
+  list(LENGTH exr_player_openexr_sources exr_player_openexr_source_count)
+  if(exr_player_openexr_source_count EQUAL 1)
+    list(GET exr_player_openexr_sources 0 EXR_DECODER_OPENEXR_SOURCE_DIR)
+  endif()
+endif()
+set(EXR_DECODER_ENABLE_CUDA "${EXR_PLAYER_HAS_CUDA}")
+add_subdirectory(exr_decoder)
 
 set(EXR_PLAYER_UE_OCIO_DEPLOY "${EXR_PLAYER_UE_ENGINE_ROOT}/Source/ThirdParty/OpenColorIO/Deploy/OpenColorIO")
 set(EXR_PLAYER_UE_OCIO_LIB_DIR "${EXR_PLAYER_UE_OCIO_DEPLOY}/lib/Win64/x64")
@@ -53,9 +63,17 @@ set(EXR_PLAYER_COMMON_DEFINES
   OPENEXR_DLL
 )
 
-set(OPENEXR_CORE_INTERNAL_DIR
-  "${EXR_PLAYER_DEPS_ROOT}/vcpkg_installed/vcpkg/blds/openexr/src/v3.4.10-b0f6f6113a.clean/src/lib/OpenEXRCore"
-)
+add_library(exr_player_cuda_interop STATIC)
+target_compile_definitions(exr_player_cuda_interop PRIVATE ${EXR_PLAYER_COMMON_DEFINES})
+target_link_libraries(exr_player_cuda_interop PUBLIC exr_decoder::exr_decoder)
+if(EXR_PLAYER_HAS_CUDA)
+  target_sources(exr_player_cuda_interop PRIVATE native_player/src/cuda_tonemap.cu)
+  target_link_libraries(exr_player_cuda_interop PRIVATE CUDA::cudart)
+  set_target_properties(exr_player_cuda_interop PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+  target_compile_options(exr_player_cuda_interop PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--allow-unsupported-compiler>)
+else()
+  target_sources(exr_player_cuda_interop PRIVATE native_player/src/cuda_stub.cpp)
+endif()
 
 function(configure_exr_player_target target_name)
   target_include_directories(${target_name} PRIVATE native_player/src)
@@ -74,25 +92,6 @@ function(configure_exr_player_target target_name)
     d3dcompiler
     avrt
   )
-
-  if(EXR_PLAYER_HAS_CUDA)
-    target_sources(${target_name} PRIVATE
-      native_player/src/cuda_tonemap.cu
-      native_player/src/cuda_dwab_decoder.cu
-      "${OPENEXR_CORE_INTERNAL_DIR}/internal_huf.c"
-      "${OPENEXR_CORE_INTERNAL_DIR}/memory.c"
-    )
-    target_include_directories(${target_name} PRIVATE "${OPENEXR_CORE_INTERNAL_DIR}")
-    target_link_libraries(${target_name} PRIVATE CUDA::cudart "${EXR_PLAYER_VCPKG_LIB_DIR}/deflate.lib")
-    target_compile_definitions(${target_name} PRIVATE EXR_PLAYER_HAS_CUDA=1)
-    set_target_properties(${target_name} PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-    target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--allow-unsupported-compiler>)
-  else()
-    target_sources(${target_name} PRIVATE
-      native_player/src/cuda_stub.cpp
-      native_player/src/cuda_dwab_decoder_stub.cpp
-    )
-  endif()
 
   if(EXR_PLAYER_HAS_DIRECTSTORAGE)
     target_compile_definitions(${target_name} PRIVATE EXR_PLAYER_HAS_DIRECTSTORAGE=1)
@@ -150,6 +149,7 @@ add_executable(dwab_d3d12_streamer
   native_player/src/sequence_probe.cpp
 )
 configure_exr_player_target(dwab_d3d12_streamer)
+target_link_libraries(dwab_d3d12_streamer PRIVATE exr_player_cuda_interop)
 add_custom_command(TARGET dwab_d3d12_streamer POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_SOURCE_DIR}/native_player/third_party/GPURealTimeBC6H/bin/compress.hlsl"
@@ -161,6 +161,7 @@ add_executable(bc6_copy_bench
   native_player/src/d3d12_shared_ring.cpp
 )
 configure_exr_player_target(bc6_copy_bench)
+target_link_libraries(bc6_copy_bench PRIVATE exr_player_cuda_interop)
 add_custom_command(TARGET bc6_copy_bench POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_SOURCE_DIR}/native_player/third_party/GPURealTimeBC6H/bin/compress.hlsl"
@@ -173,24 +174,26 @@ add_executable(dds_copy_bench
   native_player/src/sequence_probe.cpp
 )
 configure_exr_player_target(dds_copy_bench)
+target_link_libraries(dds_copy_bench PRIVATE exr_player_cuda_interop)
 add_custom_command(TARGET dds_copy_bench POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_SOURCE_DIR}/native_player/third_party/GPURealTimeBC6H/bin/compress.hlsl"
     "$<TARGET_FILE_DIR:dds_copy_bench>/compress.hlsl"
 )
 
-add_executable(dds_vvvv_player
-  native_player/src/dds_vvvv_player.cpp
+add_executable(dds_player
+  native_player/src/dds_player.cpp
   native_player/src/sequence_probe.cpp
 )
-configure_exr_player_target(dds_vvvv_player)
-configure_exr_player_ocio_target(dds_vvvv_player)
+configure_exr_player_target(dds_player)
+configure_exr_player_ocio_target(dds_player)
 
 add_executable(dwab_prepare_bench
   native_player/src/dwab_prepare_bench.cpp
   native_player/src/sequence_probe.cpp
 )
 configure_exr_player_target(dwab_prepare_bench)
+target_link_libraries(dwab_prepare_bench PRIVATE exr_decoder::exr_decoder)
 
 add_executable(dwab_d3d12_stream_verify
   native_player/src/dwab_d3d12_stream_verify.cpp

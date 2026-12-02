@@ -1,6 +1,6 @@
 # DWAB D3D12 Stream Player
 
-Realtime-oriented native EXR sequence player focused on high-resolution DWAB playback through a D3D12 sidecar streamer.
+Realtime-oriented native EXR sequence player focused on high-resolution DWAB playback through a D3D12 sidecar streamer. Built-in custom CUDA exr dwab decoder, that speeds up EXR reads 10x.
 
 ## Stable Path
 

@@ -13,6 +13,42 @@ The current benchmark path is the D3D12 player plus sidecar. Older D3D11 viewer/
 
 ## Build
 
+### Standalone BC6U DDS player
+
+On Windows, install Visual Studio 2022 with Desktop development with C++,
+CMake 3.25 or later, and vcpkg. Run these commands from the repository root.
+
+```powershell
+vcpkg install --triplet x64-windows
+cmake -S . -B build_dds -G "Visual Studio 17 2022" -A x64 `
+  -DCMAKE_PREFIX_PATH="$PWD/vcpkg_installed/x64-windows" `
+  -DEXR_PLAYER_ENABLE_CUDA=OFF
+cmake --build build_dds --config Release --target dds_vvvv_player
+```
+
+The player loads BC6U (`DXGI_FORMAT_BC6H_UF16`) DDS sequences into D3D11 textures
+and presents with vsync. Use a folder containing a sequence of your own frames.
+
+```powershell
+& ".\build_dds\Release\dds_vvvv_player.exe" --folder "D:\Sequences\DDS" --preload 16 --workers 8 --no-title
+```
+
+Press `D` to toggle the debug overlay or pass `--debug-overlay` to open it at
+launch. The ACEScg-to-sRGB display transform uses OpenColorIO from Unreal Engine
+5.7. If Unreal is installed outside the default location, set
+`EXR_PLAYER_UE_ENGINE_ROOT` to its `Engine` directory when configuring CMake.
+With OpenColorIO available, press `O` to toggle the transform or start with
+`--display-transform ocio13-srgb`.
+
+### D3D12 EXR and DirectStorage tools
+
+For the optional DirectStorage path, obtain
+[Microsoft DirectStorage SDK 1.3.0](https://www.nuget.org/packages/Microsoft.Direct3D.DirectStorage/1.3.0)
+from NuGet, extract it locally, and set
+`-DEXR_PLAYER_DIRECTSTORAGE_NATIVE_DIR="C:/path/to/extracted/package/native"`
+when configuring CMake. The standalone D3D11 DDS player builds independently
+of this SDK.
+
 From PowerShell:
 
 ```powershell

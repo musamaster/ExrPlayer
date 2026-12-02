@@ -2,6 +2,7 @@ build*/
 plugin_build/
 vcpkg_installed/
 TestFootage/
+/native_player/third_party/DirectStorage/
 __pycache__/
 *.csv
 *_stdout.txt

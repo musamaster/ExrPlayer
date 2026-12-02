@@ -5,6 +5,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
+#include <dxgi1_4.h>
 #include <mmsystem.h>
 
 #include <wrl/client.h>
@@ -13,16 +14,29 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cwctype>
 #include <cstdint>
+#include <cstring>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <cmath>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef EXR_PLAYER_HAS_OCIO
+#define EXR_PLAYER_HAS_OCIO 0
+#endif
+
+#if EXR_PLAYER_HAS_OCIO
+#include <OpenColorIO/OpenColorIO.h>
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -31,6 +45,14 @@ namespace
 using Clock = std::chrono::steady_clock;
 
 constexpr uint32_t kDxgiFormatBc6hUf16 = 95;
+constexpr int kDebugOverlayWidth = 560;
+constexpr int kDebugOverlayHeight = 188;
+
+enum class DisplayTransform
+{
+    Linear,
+    OcioAces13Srgb,
+};
 
 struct Options
 {
@@ -41,6 +63,8 @@ struct Options
     int run_frames = 0;
     bool fullscreen = false;
     bool no_title = false;
+    bool debug_overlay = false;
+    DisplayTransform display_transform = DisplayTransform::Linear;
 };
 
 struct FrameTexture
@@ -87,14 +111,22 @@ struct Renderer
     int height = 720;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDXGIAdapter3> adapter3;
     ComPtr<IDXGISwapChain1> swapchain;
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11PixelShader> ps_linear;
+    ComPtr<ID3D11PixelShader> ps_ocio;
+    ComPtr<ID3D11PixelShader> ps_overlay;
     ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11BlendState> overlay_blend;
+    ComPtr<ID3D11Texture2D> overlay_texture;
+    ComPtr<ID3D11ShaderResourceView> overlay_srv;
 };
 
 std::atomic<bool> g_quit = false;
+std::atomic<bool> g_debug_overlay_visible = false;
+std::atomic<bool> g_use_ocio = false;
 
 struct WindowSize
 {
@@ -127,6 +159,41 @@ int WrapFrame(int frame, int total)
     return frame < 0 ? frame + total : frame;
 }
 
+std::wstring WidenAscii(const std::string& text)
+{
+    return std::wstring(text.begin(), text.end());
+}
+
+bool ParseDisplayTransform(const std::wstring& value, DisplayTransform& transform)
+{
+    std::wstring lower = value;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) {
+        return static_cast<wchar_t>(towlower(c));
+    });
+
+    if (lower == L"linear" || lower == L"none" || lower == L"off")
+    {
+        transform = DisplayTransform::Linear;
+        return true;
+    }
+    if (lower == L"ocio13-srgb" || lower == L"ocio-aces13-srgb" ||
+        lower == L"aces13-srgb" || lower == L"aces1.3-srgb" ||
+        lower == L"aces-1.3-srgb" || lower == L"srgb" ||
+        lower == L"rec709" || lower == L"aces13-rec709")
+    {
+        transform = DisplayTransform::OcioAces13Srgb;
+        return true;
+    }
+    return false;
+}
+
+const wchar_t* DisplayTransformName(DisplayTransform transform)
+{
+    return transform == DisplayTransform::OcioAces13Srgb
+        ? L"OCIO ACES13 SRGB"
+        : L"LINEAR";
+}
+
 bool ParseOptions(int argc, wchar_t** argv, Options& options)
 {
     for (int i = 1; i < argc; ++i)
@@ -146,6 +213,20 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
             options.fullscreen = true;
         else if (arg == L"--no-title")
             options.no_title = true;
+        else if (arg == L"--debug-overlay" || arg == L"--debug-window")
+            options.debug_overlay = true;
+        else if ((arg == L"--display-transform" || arg == L"--view-transform") && i + 1 < argc)
+        {
+            if (!ParseDisplayTransform(argv[++i], options.display_transform))
+            {
+                std::wcerr << L"unknown display transform\n";
+                return false;
+            }
+        }
+        else if (arg == L"--ocio13-srgb" || arg == L"--aces13-srgb" || arg == L"--ocio")
+            options.display_transform = DisplayTransform::OcioAces13Srgb;
+        else if (arg == L"--linear")
+            options.display_transform = DisplayTransform::Linear;
         else if (arg.size() > 2 && arg[0] == L'-' && arg[1] == L'-')
         {
             std::wcerr << L"unknown option: " << arg << L"\n";
@@ -156,7 +237,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
     }
     if (options.folder.empty())
     {
-        std::wcerr << L"Usage: dds_vvvv_player --folder path [--preload 2] [--workers 4] [--fps 60] [--fullscreen] [--run-frames N]\n";
+        std::wcerr << L"Usage: dds_vvvv_player --folder path [--preload 2] [--workers 4] [--fps 60] [--display-transform linear|ocio13-srgb] [--debug-overlay] [--fullscreen] [--run-frames N]\n";
         return false;
     }
     return true;
@@ -203,6 +284,139 @@ bool CompileShader(const char* source, const char* entry, const char* target, Co
     return true;
 }
 
+const char* FullscreenVertexShaderSource()
+{
+    return R"(
+struct VSOut
+{
+    float4 pos : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+VSOut VS(uint vertex_id : SV_VertexID)
+{
+    float2 pos[3] = { float2(-1.0, -1.0), float2(-1.0, 3.0), float2(3.0, -1.0) };
+    float2 uv[3] = { float2(0.0, 1.0), float2(0.0, -1.0), float2(2.0, 1.0) };
+    VSOut o;
+    o.pos = float4(pos[vertex_id], 0.0, 1.0);
+    o.uv = uv[vertex_id];
+    return o;
+}
+)";
+}
+
+std::string BuildLinearShaderSource()
+{
+    std::string shader = R"(
+Texture2D<float4> SourceTex : register(t0);
+SamplerState LinearSampler : register(s0);
+)";
+    shader += FullscreenVertexShaderSource();
+    shader += R"(
+float4 PS(VSOut input) : SV_Target
+{
+    float3 c = SourceTex.Sample(LinearSampler, input.uv).rgb;
+    return float4(saturate(c), 1.0);
+}
+)";
+    return shader;
+}
+
+bool BuildOcioAces13SrgbShaderSource(std::string& out_shader, std::wstring& error)
+{
+#if EXR_PLAYER_HAS_OCIO
+    try
+    {
+        namespace OCIO = OCIO_NAMESPACE;
+
+        const OCIO::ConstConfigRcPtr config =
+            OCIO::Config::CreateFromBuiltinConfig("cg-config-v2.2.0_aces-v1.3_ocio-v2.4");
+        const OCIO::ConstProcessorRcPtr processor =
+            config->getProcessor("ACEScg", "sRGB - Display", "ACES 1.0 - SDR Video", OCIO::TRANSFORM_DIR_FORWARD);
+        const OCIO::ConstGPUProcessorRcPtr gpu_processor =
+            processor->getOptimizedGPUProcessor(OCIO::OPTIMIZATION_DEFAULT);
+
+        OCIO::GpuShaderDescRcPtr shader_desc = OCIO::GpuShaderDesc::CreateShaderDesc();
+        shader_desc->setLanguage(OCIO::GPU_LANGUAGE_HLSL_SM_5_0);
+        shader_desc->setFunctionName("OCIOConvert");
+        shader_desc->setResourcePrefix("Ocio");
+        shader_desc->setAllowTexture1D(false);
+        gpu_processor->extractGpuShaderInfo(shader_desc);
+
+        if (shader_desc->getNumTextures() != 0 || shader_desc->getNum3DTextures() != 0)
+        {
+            std::wstringstream ss;
+            ss << L"OCIO generated "
+               << shader_desc->getNumTextures() << L" 2D LUT(s) and "
+               << shader_desc->getNum3DTextures() << L" 3D LUT(s); LUT resources are not bound in this lightweight DDS player.";
+            error = ss.str();
+            return false;
+        }
+
+        const char* generated_ocio = shader_desc->getShaderText();
+        if (!generated_ocio || generated_ocio[0] == '\0')
+        {
+            error = L"OCIO generated an empty shader.";
+            return false;
+        }
+
+        out_shader = R"(
+Texture2D<float4> SourceTex : register(t0);
+SamplerState LinearSampler : register(s0);
+)";
+        out_shader += FullscreenVertexShaderSource();
+        out_shader += "\n";
+        out_shader += generated_ocio;
+        out_shader += R"(
+
+float4 PS(VSOut input) : SV_Target
+{
+    float4 sample = SourceTex.Sample(LinearSampler, input.uv);
+    float4 display = OCIOConvert(float4(sample.rgb, 1.0));
+    return float4(saturate(display.rgb), 1.0);
+}
+)";
+        return true;
+    }
+    catch (const OCIO_NAMESPACE::Exception& ex)
+    {
+        error = L"OCIO ACES 1.3 sRGB shader generation failed: " + WidenAscii(ex.what());
+        return false;
+    }
+    catch (const std::exception& ex)
+    {
+        error = L"OCIO ACES 1.3 sRGB shader generation failed: " + WidenAscii(ex.what());
+        return false;
+    }
+#else
+    (void)out_shader;
+    error = L"OCIO display transform requested, but this build was not linked with OpenColorIO.";
+    return false;
+#endif
+}
+
+std::string BuildOverlayShaderSource()
+{
+    std::string shader = R"(
+Texture2D<float4> OverlayTex : register(t0);
+)";
+    shader += FullscreenVertexShaderSource();
+    shader += R"(
+float4 PSOverlay(VSOut input) : SV_Target
+{
+    int2 p = int2(input.pos.xy) - int2(12, 12);
+    if (p.x < 0 || p.y < 0 || p.x >= )";
+    shader += std::to_string(kDebugOverlayWidth);
+    shader += R"( || p.y >= )";
+    shader += std::to_string(kDebugOverlayHeight);
+    shader += R"()
+        return float4(0.0, 0.0, 0.0, 0.0);
+    return OverlayTex.Load(int3(p, 0));
+}
+)";
+    return shader;
+}
+
 bool CreateRenderTarget(Renderer& r, std::wstring& error)
 {
     ComPtr<ID3D11Texture2D> backbuffer;
@@ -221,7 +435,7 @@ bool CreateRenderTarget(Renderer& r, std::wstring& error)
     return true;
 }
 
-bool InitRenderer(Renderer& r, HWND hwnd, int width, int height, std::wstring& error)
+bool InitRenderer(Renderer& r, HWND hwnd, int width, int height, bool want_ocio, std::wstring& error)
 {
     r.hwnd = hwnd;
     r.width = width;
@@ -257,6 +471,7 @@ bool InitRenderer(Renderer& r, HWND hwnd, int width, int height, std::wstring& e
         error = L"DXGI factory query failed";
         return false;
     }
+    adapter.As(&r.adapter3);
 
     DXGI_SWAP_CHAIN_DESC1 desc {};
     desc.Width = static_cast<UINT>(width);
@@ -279,37 +494,11 @@ bool InitRenderer(Renderer& r, HWND hwnd, int width, int height, std::wstring& e
     if (!CreateRenderTarget(r, error))
         return false;
 
-    static constexpr char kShader[] = R"(
-Texture2D<float4> SourceTex : register(t0);
-SamplerState LinearSampler : register(s0);
-
-struct VSOut
-{
-    float4 pos : SV_Position;
-    float2 uv : TEXCOORD0;
-};
-
-VSOut VS(uint vertex_id : SV_VertexID)
-{
-    float2 pos[3] = { float2(-1.0, -1.0), float2(-1.0, 3.0), float2(3.0, -1.0) };
-    float2 uv[3] = { float2(0.0, 1.0), float2(0.0, -1.0), float2(2.0, 1.0) };
-    VSOut o;
-    o.pos = float4(pos[vertex_id], 0.0, 1.0);
-    o.uv = uv[vertex_id];
-    return o;
-}
-
-float4 PS(VSOut input) : SV_Target
-{
-    float3 c = SourceTex.Sample(LinearSampler, input.uv).rgb;
-    return float4(saturate(c), 1.0);
-}
-)";
-
+    const std::string linear_shader = BuildLinearShaderSource();
     ComPtr<ID3DBlob> vs_blob;
-    ComPtr<ID3DBlob> ps_blob;
-    if (!CompileShader(kShader, "VS", "vs_5_0", vs_blob, error) ||
-        !CompileShader(kShader, "PS", "ps_5_0", ps_blob, error))
+    ComPtr<ID3DBlob> ps_linear_blob;
+    if (!CompileShader(linear_shader.c_str(), "VS", "vs_5_0", vs_blob, error) ||
+        !CompileShader(linear_shader.c_str(), "PS", "ps_5_0", ps_linear_blob, error))
         return false;
     hr = r.device->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &r.vs);
     if (FAILED(hr))
@@ -317,10 +506,52 @@ float4 PS(VSOut input) : SV_Target
         error = L"CreateVertexShader failed " + HrString(hr);
         return false;
     }
-    hr = r.device->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &r.ps);
+    hr = r.device->CreatePixelShader(ps_linear_blob->GetBufferPointer(), ps_linear_blob->GetBufferSize(), nullptr, &r.ps_linear);
     if (FAILED(hr))
     {
-        error = L"CreatePixelShader failed " + HrString(hr);
+        error = L"CreatePixelShader(linear) failed " + HrString(hr);
+        return false;
+    }
+
+#if EXR_PLAYER_HAS_OCIO
+    const bool compile_ocio = true;
+#else
+    const bool compile_ocio = want_ocio;
+#endif
+
+    if (compile_ocio)
+    {
+        std::string ocio_shader;
+        ComPtr<ID3DBlob> ps_ocio_blob;
+        if (!BuildOcioAces13SrgbShaderSource(ocio_shader, error) ||
+            !CompileShader(ocio_shader.c_str(), "PS", "ps_5_0", ps_ocio_blob, error))
+        {
+            if (!want_ocio)
+                error.clear();
+            else
+                return false;
+        }
+        else
+        {
+            hr = r.device->CreatePixelShader(ps_ocio_blob->GetBufferPointer(), ps_ocio_blob->GetBufferSize(), nullptr, &r.ps_ocio);
+            if (FAILED(hr))
+            {
+                error = L"CreatePixelShader(OCIO) failed " + HrString(hr);
+                return false;
+            }
+        }
+        if (want_ocio && !r.ps_ocio)
+            return false;
+    }
+
+    const std::string overlay_shader = BuildOverlayShaderSource();
+    ComPtr<ID3DBlob> ps_overlay_blob;
+    if (!CompileShader(overlay_shader.c_str(), "PSOverlay", "ps_5_0", ps_overlay_blob, error))
+        return false;
+    hr = r.device->CreatePixelShader(ps_overlay_blob->GetBufferPointer(), ps_overlay_blob->GetBufferSize(), nullptr, &r.ps_overlay);
+    if (FAILED(hr))
+    {
+        error = L"CreatePixelShader(overlay) failed " + HrString(hr);
         return false;
     }
 
@@ -337,10 +568,160 @@ float4 PS(VSOut input) : SV_Target
         return false;
     }
 
+    D3D11_BLEND_DESC blend_desc {};
+    blend_desc.RenderTarget[0].BlendEnable = TRUE;
+    blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+    blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+    blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+    blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+    hr = r.device->CreateBlendState(&blend_desc, &r.overlay_blend);
+    if (FAILED(hr))
+    {
+        error = L"CreateBlendState(overlay) failed " + HrString(hr);
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC overlay_desc {};
+    overlay_desc.Width = kDebugOverlayWidth;
+    overlay_desc.Height = kDebugOverlayHeight;
+    overlay_desc.MipLevels = 1;
+    overlay_desc.ArraySize = 1;
+    overlay_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    overlay_desc.SampleDesc.Count = 1;
+    overlay_desc.Usage = D3D11_USAGE_DYNAMIC;
+    overlay_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    overlay_desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    hr = r.device->CreateTexture2D(&overlay_desc, nullptr, &r.overlay_texture);
+    if (FAILED(hr))
+    {
+        error = L"CreateTexture2D(debug overlay) failed " + HrString(hr);
+        return false;
+    }
+    hr = r.device->CreateShaderResourceView(r.overlay_texture.Get(), nullptr, &r.overlay_srv);
+    if (FAILED(hr))
+    {
+        error = L"CreateShaderResourceView(debug overlay) failed " + HrString(hr);
+        return false;
+    }
+
     return true;
 }
 
-void Render(Renderer& r, ID3D11ShaderResourceView* srv)
+struct VideoMemoryStats
+{
+    bool valid = false;
+    uint64_t usage_mib = 0;
+    uint64_t budget_mib = 0;
+};
+
+VideoMemoryStats QueryVideoMemory(const Renderer& r)
+{
+    VideoMemoryStats stats;
+    if (!r.adapter3)
+        return stats;
+
+    DXGI_QUERY_VIDEO_MEMORY_INFO info {};
+    if (SUCCEEDED(r.adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
+    {
+        stats.valid = true;
+        stats.usage_mib = info.CurrentUsage / (1024ull * 1024ull);
+        stats.budget_mib = info.Budget / (1024ull * 1024ull);
+    }
+    return stats;
+}
+
+bool UpdateDebugOverlayTexture(Renderer& r, const std::wstring& text)
+{
+    if (!r.overlay_texture)
+        return false;
+
+    BITMAPINFO bmi {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = kDebugOverlayWidth;
+    bmi.bmiHeader.biHeight = -kDebugOverlayHeight;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc)
+        return false;
+    HBITMAP bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bitmap || !bits)
+    {
+        if (bitmap)
+            DeleteObject(bitmap);
+        DeleteDC(dc);
+        return false;
+    }
+
+    HGDIOBJ old_bitmap = SelectObject(dc, bitmap);
+    HBRUSH panel_brush = CreateSolidBrush(RGB(8, 10, 12));
+    HBRUSH border_brush = CreateSolidBrush(RGB(80, 104, 120));
+    RECT panel { 0, 0, kDebugOverlayWidth, kDebugOverlayHeight };
+    FillRect(dc, &panel, panel_brush);
+    FrameRect(dc, &panel, border_brush);
+
+    HFONT font = CreateFontW(
+        -16,
+        0,
+        0,
+        0,
+        FW_SEMIBOLD,
+        FALSE,
+        FALSE,
+        FALSE,
+        DEFAULT_CHARSET,
+        OUT_OUTLINE_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        FIXED_PITCH | FF_MODERN,
+        L"Consolas");
+    HGDIOBJ old_font = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+
+    RECT title_rect { 16, 10, kDebugOverlayWidth - 16, 34 };
+    SetTextColor(dc, RGB(118, 220, 255));
+    DrawTextW(dc, L"DDS DEBUG", -1, &title_rect, DT_LEFT | DT_TOP | DT_SINGLELINE);
+
+    RECT text_rect { 16, 40, kDebugOverlayWidth - 16, kDebugOverlayHeight - 12 };
+    SetTextColor(dc, RGB(235, 244, 249));
+    DrawTextW(dc, text.c_str(), -1, &text_rect, DT_LEFT | DT_TOP | DT_NOCLIP);
+
+    uint8_t* pixel_bytes = static_cast<uint8_t*>(bits);
+    for (int i = 0; i < kDebugOverlayWidth * kDebugOverlayHeight; ++i)
+        pixel_bytes[static_cast<size_t>(i) * 4u + 3u] = 226u;
+
+    D3D11_MAPPED_SUBRESOURCE mapped {};
+    HRESULT hr = r.context->Map(r.overlay_texture.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+    if (SUCCEEDED(hr))
+    {
+        const uint8_t* src = static_cast<const uint8_t*>(bits);
+        for (int y = 0; y < kDebugOverlayHeight; ++y)
+        {
+            memcpy(
+                static_cast<uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
+                src + static_cast<size_t>(y) * kDebugOverlayWidth * 4u,
+                static_cast<size_t>(kDebugOverlayWidth) * 4u);
+        }
+        r.context->Unmap(r.overlay_texture.Get(), 0);
+    }
+
+    SelectObject(dc, old_font);
+    SelectObject(dc, old_bitmap);
+    DeleteObject(font);
+    DeleteObject(panel_brush);
+    DeleteObject(border_brush);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    return SUCCEEDED(hr);
+}
+
+void Render(Renderer& r, ID3D11ShaderResourceView* srv, bool use_ocio)
 {
     const float clear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     r.context->OMSetRenderTargets(1, r.rtv.GetAddressOf(), nullptr);
@@ -353,12 +734,30 @@ void Render(Renderer& r, ID3D11ShaderResourceView* srv)
     r.context->RSSetViewports(1, &viewport);
     r.context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     r.context->VSSetShader(r.vs.Get(), nullptr, 0);
-    r.context->PSSetShader(r.ps.Get(), nullptr, 0);
+    ID3D11PixelShader* ps = (use_ocio && r.ps_ocio) ? r.ps_ocio.Get() : r.ps_linear.Get();
+    r.context->PSSetShader(ps, nullptr, 0);
     r.context->PSSetShaderResources(0, 1, &srv);
     r.context->PSSetSamplers(0, 1, r.sampler.GetAddressOf());
     r.context->Draw(3, 0);
     ID3D11ShaderResourceView* null_srv = nullptr;
     r.context->PSSetShaderResources(0, 1, &null_srv);
+}
+
+void DrawDebugOverlay(Renderer& r)
+{
+    if (!r.overlay_srv || !r.ps_overlay || !r.overlay_blend)
+        return;
+
+    const float blend_factor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    r.context->OMSetBlendState(r.overlay_blend.Get(), blend_factor, 0xffffffffu);
+    r.context->VSSetShader(r.vs.Get(), nullptr, 0);
+    r.context->PSSetShader(r.ps_overlay.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* overlay_srv = r.overlay_srv.Get();
+    r.context->PSSetShaderResources(0, 1, &overlay_srv);
+    r.context->Draw(3, 0);
+    ID3D11ShaderResourceView* null_srv = nullptr;
+    r.context->PSSetShaderResources(0, 1, &null_srv);
+    r.context->OMSetBlendState(nullptr, blend_factor, 0xffffffffu);
 }
 
 bool CreateEmptyBc6Texture(
@@ -593,6 +992,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         DestroyWindow(hwnd);
         return 0;
     }
+    if (msg == WM_KEYDOWN && (wparam == 'D'))
+    {
+        g_debug_overlay_visible = !g_debug_overlay_visible.load();
+        return 0;
+    }
+    if (msg == WM_KEYDOWN && (wparam == 'O' || wparam == 'C'))
+    {
+        g_use_ocio = !g_use_ocio.load();
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
@@ -682,6 +1091,8 @@ int wmain(int argc, wchar_t** argv)
     Options options;
     if (!ParseOptions(argc, argv, options))
         return 1;
+    g_debug_overlay_visible = options.debug_overlay;
+    g_use_ocio = options.display_transform == DisplayTransform::OcioAces13Srgb;
 
     SequenceProbeResult probe;
     std::wstring error;
@@ -703,7 +1114,9 @@ int wmain(int argc, wchar_t** argv)
                << L" size=" << width << L"x" << height
                << L" preload=" << options.preload
                << L" workers=" << options.workers
-               << L" fps=" << options.fps << L"\n";
+               << L" fps=" << options.fps
+               << L" view=" << DisplayTransformName(options.display_transform)
+               << L" debug=" << (options.debug_overlay ? L"on" : L"off") << L"\n";
 
     HINSTANCE instance = GetModuleHandleW(nullptr);
     HWND hwnd = CreatePlayerWindow(instance, width, height, options.fullscreen, options.no_title);
@@ -718,7 +1131,13 @@ int wmain(int argc, wchar_t** argv)
     GetClientRect(hwnd, &client_rect);
     const int present_width = std::max(1L, client_rect.right - client_rect.left);
     const int present_height = std::max(1L, client_rect.bottom - client_rect.top);
-    if (!InitRenderer(renderer, hwnd, present_width, present_height, error))
+    if (!InitRenderer(
+            renderer,
+            hwnd,
+            present_width,
+            present_height,
+            options.display_transform == DisplayTransform::OcioAces13Srgb,
+            error))
     {
         std::wcerr << error << L"\n";
         return 4;
@@ -758,7 +1177,11 @@ int wmain(int argc, wchar_t** argv)
     LARGE_INTEGER qpf {};
     QueryPerformanceFrequency(&qpf);
     auto last_tick = Clock::now();
+    auto fps_tick = Clock::now();
+    auto next_overlay_update = Clock::now();
     auto playback_started = Clock::now();
+    int fps_frames = 0;
+    double displayed_fps = 0.0;
 
     while (PumpMessages())
     {
@@ -769,6 +1192,9 @@ int wmain(int argc, wchar_t** argv)
 
         FrameTexture selected;
         bool advanced = false;
+        int ready_total = 0;
+        int ready_run = 0;
+        int queued_jobs = 0;
         {
             std::lock_guard<std::mutex> lock(cache.mutex);
             if (FrameTexture* ready = FindReadyTexture(cache.ready, current_frame))
@@ -777,6 +1203,9 @@ int wmain(int argc, wchar_t** argv)
                 advanced = true;
             }
             TrimReadyTextures(cache.ready, current_frame, total_frames, options.preload + 4);
+            ready_total = static_cast<int>(cache.ready.size());
+            queued_jobs = static_cast<int>(cache.jobs.size());
+            ready_run = CountReadyRun(cache.ready, current_frame, total_frames, options.preload + 1);
         }
 
         if (!advanced && current_texture.srv)
@@ -792,7 +1221,31 @@ int wmain(int argc, wchar_t** argv)
 
         if (selected.srv)
         {
-            Render(renderer, selected.srv.Get());
+            const auto now_for_overlay = Clock::now();
+            if (g_debug_overlay_visible.load() && now_for_overlay >= next_overlay_update)
+            {
+                const VideoMemoryStats vram = QueryVideoMemory(renderer);
+                std::wstringstream debug;
+                debug << std::fixed << std::setprecision(1)
+                      << L"FRAME   " << selected.frame << L" / " << total_frames << L"\n"
+                      << L"FPS     " << displayed_fps << L"   VDROPS " << stats.slow_gt_20ms << L"\n"
+                      << L"SEQDROP " << stats.sequence_drops << L"   HELD " << stats.held << L"   MISS " << stats.misses << L"\n"
+                      << L"CACHE   RUN " << ready_run << L" / " << (options.preload + 1)
+                      << L"   READY " << ready_total << L"   Q " << queued_jobs << L"\n";
+                if (vram.valid)
+                    debug << L"VRAM    " << vram.usage_mib << L" / " << vram.budget_mib << L" MIB\n";
+                else
+                    debug << L"VRAM    unavailable\n";
+                debug << L"VIEW    "
+                      << ((g_use_ocio.load() && renderer.ps_ocio) ? L"OCIO ACES13 SRGB" : L"LINEAR")
+                      << L"\nKEYS    D DEBUG   O/C VIEW   ESC QUIT";
+                UpdateDebugOverlayTexture(renderer, debug.str());
+                next_overlay_update = now_for_overlay + std::chrono::milliseconds(250);
+            }
+
+            Render(renderer, selected.srv.Get(), g_use_ocio.load());
+            if (g_debug_overlay_visible.load())
+                DrawDebugOverlay(renderer);
             HRESULT hr = renderer.swapchain->Present(1, 0);
             if (FAILED(hr))
             {
@@ -806,6 +1259,7 @@ int wmain(int argc, wchar_t** argv)
             }
             last_presented_frame = selected.frame;
             ++stats.presented;
+            ++fps_frames;
         }
 
         current_frame = next_frame;
@@ -815,6 +1269,13 @@ int wmain(int argc, wchar_t** argv)
         if (frame_ms > 20.0)
             ++stats.slow_gt_20ms;
         const auto now = Clock::now();
+        const double fps_window_seconds = std::chrono::duration<double>(now - fps_tick).count();
+        if (fps_window_seconds >= 0.5)
+        {
+            displayed_fps = static_cast<double>(fps_frames) / fps_window_seconds;
+            fps_frames = 0;
+            fps_tick = now;
+        }
         if (std::chrono::duration_cast<std::chrono::seconds>(now - last_tick).count() >= 1)
         {
             last_tick = now;
@@ -823,14 +1284,16 @@ int wmain(int argc, wchar_t** argv)
                 wchar_t title[256] {};
                 swprintf_s(
                     title,
-                    L"DDS VVVV Parity frame=%d presented=%d held=%d misses=%d seqdrops=%d slow20=%d maxMs=%.3f",
+                    L"DDS VVVV Parity frame=%d fps=%.1f presented=%d held=%d misses=%d seqdrops=%d slow20=%d maxMs=%.3f view=%s",
                     current_frame,
+                    displayed_fps,
                     stats.presented,
                     stats.held,
                     stats.misses,
                     stats.sequence_drops,
                     stats.slow_gt_20ms,
-                    stats.max_frame_ms);
+                    stats.max_frame_ms,
+                    (g_use_ocio.load() && renderer.ps_ocio) ? L"OCIO" : L"Linear");
                 SetWindowTextW(hwnd, title);
             }
         }

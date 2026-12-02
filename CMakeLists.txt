@@ -184,6 +184,7 @@ add_executable(dds_vvvv_player
   native_player/src/sequence_probe.cpp
 )
 configure_exr_player_target(dds_vvvv_player)
+configure_exr_player_ocio_target(dds_vvvv_player)
 
 add_executable(dwab_prepare_bench
   native_player/src/dwab_prepare_bench.cpp
